@@ -1,0 +1,450 @@
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+impl MediaKind {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" => Some(Self::Image),
+            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "flv" | "wmv" | "ts" => {
+                Some(Self::Video)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetResolution {
+    Scale1x,
+    Scale2x,
+    Scale4x,
+    P1080,
+    P1440,
+    P4K,
+}
+
+impl TargetResolution {
+    pub const ALL: [Self; 6] = [
+        Self::Scale1x,
+        Self::Scale2x,
+        Self::Scale4x,
+        Self::P1080,
+        Self::P1440,
+        Self::P4K,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scale1x => "1×",
+            Self::Scale2x => "2×",
+            Self::Scale4x => "4×",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P4K => "4K",
+        }
+    }
+
+    pub fn file_suffix(self) -> &'static str {
+        match self {
+            Self::Scale1x => "1x",
+            Self::Scale2x => "2x",
+            Self::Scale4x => "4x",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P4K => "4K",
+        }
+    }
+
+    /// Computes exact output dimensions preserving aspect ratio.
+    /// For video, ensures both width and height are even (required by YUV420p/NVENC).
+    pub fn compute_dims(self, src_w: u32, src_h: u32, is_video: bool) -> (u32, u32) {
+        let (mut w, mut h) = match self {
+            Self::Scale1x => (src_w, src_h),
+            Self::Scale2x => (src_w.saturating_mul(2), src_h.saturating_mul(2)),
+            Self::Scale4x => (src_w.saturating_mul(4), src_h.saturating_mul(4)),
+            Self::P1080 => fit_short_side(src_w, src_h, 1080),
+            Self::P1440 => fit_short_side(src_w, src_h, 1440),
+            Self::P4K => fit_short_side(src_w, src_h, 2160),
+        };
+        if is_video {
+            w = w.next_multiple_of(2);
+            h = h.next_multiple_of(2);
+        }
+        (w.max(2), h.max(2))
+    }
+}
+
+fn fit_short_side(src_w: u32, src_h: u32, target_short_side: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (target_short_side, target_short_side);
+    }
+    if src_w >= src_h {
+        let scale = f64::from(target_short_side) / f64::from(src_h);
+        ((f64::from(src_w) * scale).round() as u32, target_short_side)
+    } else {
+        let scale = f64::from(target_short_side) / f64::from(src_w);
+        (target_short_side, (f64::from(src_h) * scale).round() as u32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    WebP,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub const ALL: [Self; 3] = [Self::Png, Self::WebP, Self::Jpeg];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::WebP => "WebP",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::WebP => "webp",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    H265,
+    Av1,
+}
+
+impl VideoCodec {
+    pub const ALL: [Self; 3] = [Self::H264, Self::H265, Self::Av1];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::H264 | Self::H265 | Self::Av1 => "mp4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetFps {
+    Original,
+    Fps60,
+    Double,
+}
+
+impl TargetFps {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Fps60, Self::Double];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "ORIG",
+            Self::Fps60 => "60 FPS",
+            Self::Double => "2× FPS",
+        }
+    }
+
+    /// Resolves the target output framerate given the source video's FPS.
+    /// Returns `None` when no interpolation is needed.
+    pub fn resolve_output_fps(self, src_fps: f64) -> Option<f64> {
+        match self {
+            Self::Original => None,
+            Self::Fps60 => {
+                if src_fps >= 59.5 {
+                    None
+                } else {
+                    Some(60.0)
+                }
+            }
+            Self::Double => Some((src_fps * 2.0).min(120.0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelPreset {
+    /// RealESR-General-x4v3 (SRVGGNetCompact FP16) — ~2.3 MB, fastest real-time speed
+    FastV3,
+    /// 4x-UltraSharp V2 (FP32) — natural textures & mild artifact cleanup
+    UltraSharpV2,
+    /// 4xNomos8kDAT (Dual Aggregation Transformer, FP32) — strong denoise + compression restore
+    NomosDat,
+    /// 4xNomos8kSCHAT-L (Hybrid Attention Transformer Large, FP32) — heavyweight flagship restore
+    NomosHatL,
+    /// RealESRGAN-x4plus (RRDBNet FP16) — classic sharp photographic upscale
+    UltraX4,
+    /// RealESR-Anime-x4 (FP16) — crisp line-art & animation
+    AnimeX4,
+    /// SCUNet-GAN (Swin-Conv-UNet, 1x FP32) — dedicated blind denoiser & artifact remover
+    ScuNetDenoise,
+}
+
+impl ModelPreset {
+    pub const ALL: [Self; 7] = [
+        Self::FastV3,
+        Self::UltraSharpV2,
+        Self::NomosDat,
+        Self::NomosHatL,
+        Self::UltraX4,
+        Self::AnimeX4,
+        Self::ScuNetDenoise,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastV3 => "Turbo v3",
+            Self::UltraSharpV2 => "UltraSharp v2",
+            Self::NomosDat => "Nomos DAT",
+            Self::NomosHatL => "Nomos HAT-L",
+            Self::UltraX4 => "RealESRGAN x4+",
+            Self::AnimeX4 => "Anime x4",
+            Self::ScuNetDenoise => "SCUNet Denoise",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::FastV3 => "FAST · 4×",
+            Self::UltraSharpV2 => "SHARP · 4×",
+            Self::NomosDat => "RESTORE · 4×",
+            Self::NomosHatL => "ULTRA · 4×",
+            Self::UltraX4 => "CLASSIC · 4×",
+            Self::AnimeX4 => "ANIME · 4×",
+            Self::ScuNetDenoise => "DENOISE · 1×",
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::FastV3 => "RealESR_Gx4_fp16.onnx",
+            Self::UltraSharpV2 => "4x-UltraSharpV2_fp32_op17.onnx",
+            Self::NomosDat => "4xNomos8kDAT.onnx",
+            Self::NomosHatL => "4xNomos8kSCHAT-L.onnx",
+            Self::UltraX4 => "RealESRGANx4_fp16.onnx",
+            Self::AnimeX4 => "RealESR_Animex4_fp16.onnx",
+            Self::ScuNetDenoise => "SCUNet-GAN.onnx",
+        }
+    }
+
+    pub fn download_url(self) -> &'static str {
+        match self {
+            Self::FastV3 => {
+                "https://huggingface.co/FuryTMP/RealESR_Gx4_fp16/resolve/main/RealESR_Gx4_fp16.onnx"
+            }
+            Self::UltraSharpV2 => {
+                "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4x-UltraSharpV2_fp32_op17.onnx"
+            }
+            Self::NomosDat => {
+                "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4xNomos8kDAT.onnx"
+            }
+            Self::NomosHatL => {
+                "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4xNomos8kSCHAT-L.onnx"
+            }
+            Self::UltraX4 => {
+                "https://huggingface.co/FuryTMP/RealESRGANx4_fp16/resolve/main/RealESRGANx4_fp16.onnx"
+            }
+            Self::AnimeX4 => {
+                "https://huggingface.co/FuryTMP/RealESR_Animex4_fp16/resolve/main/RealESR_Animex4_fp16.onnx"
+            }
+            Self::ScuNetDenoise => {
+                "https://huggingface.co/deepghs/image_restoration/resolve/main/SCUNet-GAN.onnx"
+            }
+        }
+    }
+
+    pub fn native_scale(self) -> usize {
+        match self {
+            Self::ScuNetDenoise => 1,
+            _ => 4,
+        }
+    }
+
+    /// Heavier Transformer models need smaller tiles in FP32 to avoid VRAM spikes.
+    pub fn is_heavy_transformer(self) -> bool {
+        matches!(self, Self::NomosDat | Self::NomosHatL | Self::ScuNetDenoise)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub path: PathBuf,
+    pub thumbnail_path: Option<PathBuf>,
+    pub kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+    pub frame_count: Option<u64>,
+    pub duration_secs: Option<f64>,
+}
+
+impl MediaInfo {
+    pub fn filename(&self) -> Cow<'_, str> {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or(Cow::Borrowed("unknown"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpscaleRequest {
+    pub media: MediaInfo,
+    pub resolution: TargetResolution,
+    pub image_format: ImageFormat,
+    pub video_codec: VideoCodec,
+    pub target_fps: TargetFps,
+    pub model: ModelPreset,
+}
+
+impl UpscaleRequest {
+    pub fn output_path(&self) -> PathBuf {
+        let stem = self
+            .media
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let ext = match self.media.kind {
+            MediaKind::Image => self.image_format.ext(),
+            MediaKind::Video => self.video_codec.ext(),
+        };
+        let suffix = self.resolution.file_suffix();
+        let fps_tag = if self.media.kind == MediaKind::Video {
+            match self.target_fps {
+                TargetFps::Original => "",
+                TargetFps::Fps60 => "_60fps",
+                TargetFps::Double => "_2xfps",
+            }
+        } else {
+            ""
+        };
+        let parent = self.media.path.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!("{stem}_velox_{suffix}{fps_tag}.{ext}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemCaps {
+    pub gpu_name: String,
+    pub h264_encoder: &'static str,
+    pub h265_encoder: &'static str,
+    pub av1_encoder: &'static str,
+    pub hw_accel_label: &'static str,
+    pub has_ffmpeg: bool,
+}
+
+impl SystemCaps {
+    pub fn encoder_for(&self, codec: VideoCodec) -> &'static str {
+        match codec {
+            VideoCodec::H264 => self.h264_encoder,
+            VideoCodec::H265 => self.h265_encoder,
+            VideoCodec::Av1 => self.av1_encoder,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgressEvent {
+    Status(String),
+    ModelDownload {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Progress {
+        fraction: f32,
+        current_frame: u64,
+        total_frames: u64,
+        fps: f64,
+        elapsed_secs: f64,
+    },
+    Finished {
+        output_path: PathBuf,
+        elapsed_secs: f64,
+        avg_fps: Option<f64>,
+    },
+    Cancelled,
+    Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_dims_scales_and_presets() {
+        assert_eq!(TargetResolution::Scale1x.compute_dims(640, 360, false), (640, 360));
+        assert_eq!(TargetResolution::Scale2x.compute_dims(480, 270, false), (960, 540));
+        assert_eq!(TargetResolution::Scale4x.compute_dims(480, 270, false), (1920, 1080));
+        assert_eq!(TargetResolution::P1080.compute_dims(640, 360, true), (1920, 1080));
+        assert_eq!(TargetResolution::P1440.compute_dims(640, 360, true), (2560, 1440));
+        assert_eq!(TargetResolution::P4K.compute_dims(640, 360, true), (3840, 2160));
+    }
+
+    #[test]
+    fn compute_dims_portrait_and_video_even_alignment() {
+        let (w, h) = TargetResolution::P1080.compute_dims(361, 641, true);
+        assert_eq!(w, 1080);
+        assert_eq!(h % 2, 0);
+        assert_eq!(TargetResolution::Scale2x.compute_dims(3, 5, true), (6, 10));
+    }
+
+    #[test]
+    fn compute_dims_handles_zero_and_tiny_inputs() {
+        assert_eq!(TargetResolution::P1080.compute_dims(0, 0, true), (1080, 1080));
+        assert_eq!(TargetResolution::Scale2x.compute_dims(0, 0, false), (2, 2));
+    }
+
+    #[test]
+    fn target_fps_resolution_math() {
+        assert_eq!(TargetFps::Original.resolve_output_fps(24.0), None);
+        assert_eq!(TargetFps::Fps60.resolve_output_fps(24.0), Some(60.0));
+        assert_eq!(TargetFps::Fps60.resolve_output_fps(60.0), None);
+        assert_eq!(TargetFps::Double.resolve_output_fps(24.0), Some(48.0));
+    }
+
+    #[test]
+    fn media_kind_and_output_path() {
+        assert_eq!(MediaKind::from_path(Path::new("photo.PNG")), Some(MediaKind::Image));
+        assert_eq!(MediaKind::from_path(Path::new("clip.mkv")), Some(MediaKind::Video));
+        assert_eq!(MediaKind::from_path(Path::new("notes.txt")), None);
+
+        let req = UpscaleRequest {
+            media: MediaInfo {
+                path: PathBuf::from("C:/tmp/clip.mp4"),
+                thumbnail_path: None,
+                kind: MediaKind::Video,
+                width: 480,
+                height: 270,
+                fps: Some(24.0),
+                frame_count: Some(48),
+                duration_secs: Some(2.0),
+            },
+            resolution: TargetResolution::Scale4x,
+            image_format: ImageFormat::Png,
+            video_codec: VideoCodec::H265,
+            target_fps: TargetFps::Fps60,
+            model: ModelPreset::FastV3,
+        };
+        assert_eq!(req.output_path(), PathBuf::from("C:/tmp/clip_velox_4x_60fps.mp4"));
+    }
+}

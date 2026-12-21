@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local ONNX model caches (downloaded on demand to %LOCALAPPDATA%\velox\models)
+/models/
+*.onnx
+*.onnx.part
+
+# IDE / OS metadata
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Test outputs
+*_velox_*

@@ -1,0 +1,40 @@
+[package]
+name = "velox"
+version = "0.1.0"
+edition = "2024"
+description = "Blazing-fast native Rust + GPUI AI image and video upscaler"
+
+[dependencies]
+# Native GPU-accelerated UI (Zed GPUI)
+gpui = "0.2.2"
+
+# Native ONNX Runtime with DirectML (D3D12) GPU acceleration + FP16 support
+ort = { version = "2.0.0-rc.11", features = ["download-binaries", "directml", "half"] }
+half = { version = "2.4", features = ["num-traits"] }
+ndarray = "0.16"
+
+# High-performance CPU parallelism, SIMD resizing, and lock-free channels
+rayon = "1.10"
+crossbeam-channel = "0.5"
+fast_image_resize = { version = "5.1", features = ["image"] }
+mimalloc = { version = "0.1", default-features = false }
+
+# Image I/O
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+
+# Model auto-downloader & utilities
+ureq = "3.0"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "6.0"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
