@@ -1,0 +1,10 @@
+# Cargo command aliases (the Rust equivalent of `pnpm run ...`):
+#   cargo dev    — run debug build
+#   cargo prod   — run optimized release build
+#   cargo lint   — strict clippy check (-D warnings)
+#   cargo pkg    — build optimized release binary
+[alias]
+dev = "run"
+prod = "run --release"
+lint = "clippy --all-targets -- -D warnings"
+pkg = "build --release"

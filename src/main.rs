@@ -8,8 +8,8 @@ mod pipeline;
 mod ui;
 
 use crate::config::{
-    ImageFormat, ModelPreset, ProgressEvent, TargetFps, TargetResolution, UpscaleRequest,
-    VideoCodec,
+    AdvancedOptions, ImageFormat, ModelPreset, ProgressEvent, TargetFps, TargetResolution,
+    UpscaleRequest, VideoCodec,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::probe::{detect_system_caps, probe_media};
@@ -45,7 +45,7 @@ fn main() {
     }
 
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(420.0), px(700.0)), cx);
+        let bounds = Bounds::centered(None, size(px(420.0), px(740.0)), cx);
         if let Err(err) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -117,6 +117,7 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
         video_codec,
         target_fps,
         model,
+        advanced: AdvancedOptions::default(),
     };
     let engine = Arc::new(UpscalerEngine::new());
     let rife = Arc::new(RifeInterpolator::new());
@@ -124,7 +125,7 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
     let (tx, rx) = crossbeam_channel::unbounded();
 
     let handle = std::thread::spawn(move || {
-        pipeline::run_upscale_job(engine, rife, request, caps, tx, cancel);
+        pipeline::run_upscale_batch(engine, rife, vec![request], caps, tx, cancel);
     });
 
     let mut job_error: Option<String> = None;
@@ -159,10 +160,18 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
                     fraction * 100.0,
                 );
             }
+            ProgressEvent::BatchItemStarted {
+                index,
+                total,
+                filename,
+            } => {
+                let _ = writeln!(out, "[batch] ({index}/{total}) {filename}");
+            }
             ProgressEvent::Finished {
                 output_path,
                 elapsed_secs,
                 avg_fps,
+                ..
             } => {
                 let _ = writeln!(
                     out,

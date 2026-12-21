@@ -17,8 +17,8 @@
 
 ### Key Features
 
-- **Minimal Native UI (`420 × 700` Frameless GPUI Window)**:
-  - Integrated custom titlebar (no default OS chrome), live image & video frame thumbnails, drag-and-drop + native OS File Explorer picker, and adaptive Image vs. Video controls.
+- **Minimal Native UI (`420 × 740` Frameless GPUI Window)**:
+  - Integrated custom titlebar (no default OS chrome), live image & video frame thumbnails, multi-file drag-and-drop & batch queue, native OS File Explorer picker, color-coded model resource intensity dots + `?` info tooltip, collapsible **Advanced Mode** (tile size, quality preset, audio copy/mute, custom output folder, model cache manager), and persistent user settings.
 - **Native In-Process GPU AI (`ort` + DirectML)**:
   - Runs ONNX models directly in-process over **DirectX 12 (DirectML)** on NVIDIA, AMD, and Intel GPUs — no Python environment or external CUDA SDK required.
   - Auto-detects model tensor precision (`FP16` / `FP32`), dynamic vs. static batching, and dynamically adapts tile sizes (`512px` for CNNs, `256px` for heavyweight Transformers).
@@ -90,13 +90,23 @@ Measured with the release build (`Turbo v3`, `480×270 → 1920×1080`):
 
 ## Build & Usage
 
-```powershell
-# Build optimized release binary (embeds custom Windows icon)
-cargo build --release
+Velox includes **Cargo aliases** (`.cargo/config.toml`), a zero-dependency **PowerShell runner** (`velox.ps1`), and a **`justfile`**:
 
-# Launch the desktop application
-.\target\release\velox.exe
+```powershell
+# Using Cargo aliases (built-in, zero extra tools)
+cargo dev       # Run debug build
+cargo prod      # Run optimized release build
+cargo lint      # Strict Clippy check (-D warnings)
+cargo pkg       # Build release executable
+
+# Or using the PowerShell runner
+.\velox.ps1 check   # Clippy + unit tests
+.\velox.ps1 dist    # Build & package portable dist\velox-windows-x64.zip
 ```
+
+### Publishing a GitHub Release
+
+Push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or trigger `.github/workflows/release.yml` manually in GitHub Actions to automatically lint, test, build, and attach `velox-windows-x64.zip` to a GitHub Release.
 
 ### Headless CLI Mode
 

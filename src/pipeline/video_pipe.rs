@@ -1,4 +1,7 @@
-use crate::config::{ModelPreset, ProgressEvent, SystemCaps, TargetResolution, UpscaleRequest};
+use crate::config::{
+    AudioMode, ModelPreset, ProgressEvent, QualityPreset, SystemCaps, TargetResolution,
+    TileSizeOption, UpscaleRequest,
+};
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::image_pipe::resize_rgb24_simd_into;
 use crate::pipeline::probe::silent_command;
@@ -127,32 +130,39 @@ pub fn upscale_video(
         .take()
         .context("Failed to capture FFmpeg decoder stdout")?;
 
-    // 2. Spawn Hardware-Accelerated Encoder FFmpeg (single-pass with lossless audio passthrough)
+    // 2. Spawn Hardware-Accelerated Encoder FFmpeg (single-pass with optional lossless audio copy)
     let mut enc_cmd = silent_command("ffmpeg");
-    enc_cmd
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{target_w}x{target_h}"),
-            "-r",
-            &format!("{out_fps:.6}"),
-            "-i",
-            "pipe:0",
-            "-i",
-        ])
-        .arg(&request.media.path)
-        .args([
-            "-map", "0:v:0", "-map", "1:a?", "-c:a", "copy", "-c:v", encoder,
-        ]);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{target_w}x{target_h}"),
+        "-r",
+        &format!("{out_fps:.6}"),
+        "-i",
+        "pipe:0",
+    ]);
 
-    append_encoder_tuning(&mut enc_cmd, encoder);
+    match request.advanced.audio {
+        AudioMode::Copy => {
+            enc_cmd
+                .arg("-i")
+                .arg(&request.media.path)
+                .args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+        }
+        AudioMode::Mute => {
+            enc_cmd.args(["-an"]);
+        }
+    }
+
+    enc_cmd.args(["-c:v", encoder]);
+    append_encoder_tuning(&mut enc_cmd, encoder, request.advanced.quality);
 
     enc_cmd
         .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
@@ -264,6 +274,7 @@ pub fn upscale_video(
                                 target_w,
                                 target_h,
                                 skip_upscaler,
+                                request.advanced.tile_size,
                                 &mut ai_out,
                                 &out_pool_rx,
                                 &encode_tx,
@@ -298,6 +309,7 @@ pub fn upscale_video(
                             target_w,
                             target_h,
                             skip_upscaler,
+                            request.advanced.tile_size,
                             &mut ai_out,
                             &out_pool_rx,
                             &encode_tx,
@@ -336,6 +348,7 @@ pub fn upscale_video(
                 &slice_refs,
                 src_w as usize,
                 src_h as usize,
+                request.advanced.tile_size,
                 &mut ai_outs[..n],
             );
 
@@ -449,6 +462,7 @@ fn emit_processed_frame(
     target_w: u32,
     target_h: u32,
     skip_upscaler: bool,
+    tile_opt: TileSizeOption,
     ai_out: &mut Vec<u8>,
     out_pool_rx: &crossbeam_channel::Receiver<Vec<u8>>,
     encode_tx: &Sender<Vec<u8>>,
@@ -475,6 +489,7 @@ fn emit_processed_frame(
             &[frame_rgb],
             src_w as usize,
             src_h as usize,
+            tile_opt,
             std::slice::from_mut(ai_out),
         )?;
         if ai_w as u32 != target_w || ai_h as u32 != target_h {
@@ -536,39 +551,42 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<bool
     Ok(true)
 }
 
-fn append_encoder_tuning(cmd: &mut std::process::Command, encoder: &str) {
+fn append_encoder_tuning(cmd: &mut std::process::Command, encoder: &str, quality: QualityPreset) {
+    let (nvenc_h264, nvenc_hevc, nvenc_av1, qp, crf_264, crf_265, crf_av1) = match quality {
+        QualityPreset::High => ("16", "17", "20", "17", "16", "18", "22"),
+        QualityPreset::Balanced => ("19", "21", "24", "20", "19", "21", "28"),
+        QualityPreset::Compact => ("24", "26", "30", "25", "24", "26", "34"),
+    };
     match encoder {
         "h264_nvenc" => {
             cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "19", "-b:v", "0",
+                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_h264, "-b:v", "0",
             ]);
         }
         "hevc_nvenc" => {
             cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_hevc, "-b:v", "0",
             ]);
         }
         "av1_nvenc" => {
             cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_av1, "-b:v", "0",
             ]);
         }
         "h264_amf" | "hevc_amf" | "av1_amf" => {
-            cmd.args([
-                "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20",
-            ]);
+            cmd.args(["-quality", "balanced", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]);
         }
         "h264_qsv" | "hevc_qsv" | "av1_qsv" => {
-            cmd.args(["-preset", "fast", "-global_quality", "20"]);
+            cmd.args(["-preset", "fast", "-global_quality", qp]);
         }
         "libx264" => {
-            cmd.args(["-preset", "fast", "-crf", "18"]);
+            cmd.args(["-preset", "fast", "-crf", crf_264]);
         }
         "libx265" => {
-            cmd.args(["-preset", "fast", "-crf", "21"]);
+            cmd.args(["-preset", "fast", "-crf", crf_265]);
         }
         "libsvtav1" => {
-            cmd.args(["-preset", "8", "-crf", "28"]);
+            cmd.args(["-preset", "8", "-crf", crf_av1]);
         }
         _ => {}
     }

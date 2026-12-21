@@ -49,6 +49,30 @@ pub fn rife_model_path() -> PathBuf {
     models_dir().join(RIFE_MODEL_FILENAME)
 }
 
+pub fn is_model_cached(preset: ModelPreset) -> bool {
+    fs::metadata(model_path(preset)).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES)
+}
+
+/// Returns `(cached_file_count, total_bytes)` for all `.onnx` models in the local cache directory.
+pub fn cached_models_summary() -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(models_dir()) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("onnx")
+            && let Ok(meta) = entry.metadata()
+            && meta.len() > MIN_VALID_MODEL_BYTES
+        {
+            count += 1;
+            bytes += meta.len();
+        }
+    }
+    (count, bytes)
+}
+
 /// Ensures the requested upscaling/restoration ONNX model exists locally.
 pub fn ensure_model(
     preset: ModelPreset,

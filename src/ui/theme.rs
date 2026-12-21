@@ -18,6 +18,11 @@ pub const SUCCESS_BG: u32 = 0xE7F1EA;
 pub const DANGER: u32 = 0xB91C1C;
 pub const DANGER_BG: u32 = 0xF7E8E8;
 
+/// Resource intensity indicator dots
+pub const DOT_LIGHT: u32 = 0x15803D; // Forest green — fast / low VRAM
+pub const DOT_BALANCED: u32 = 0xB45309; // Warm amber — balanced
+pub const DOT_HEAVY: u32 = 0xB91C1C; // Crimson — heavyweight transformer
+
 #[inline]
 pub fn c(hex: u32) -> Rgba {
     rgb(hex)

@@ -1,4 +1,4 @@
-use crate::config::{ModelPreset, ProgressEvent};
+use crate::config::{ModelPreset, ProgressEvent, TileSizeOption};
 use crate::engine::tensor::{
     TileBlit, TileExtract, blit_tile_crop_rgb24, chw_f16_to_rgb24, chw_f32_to_rgb24,
     extract_tile_rgb24, rgb24_to_chw_f16, rgb24_to_chw_f32,
@@ -173,6 +173,7 @@ impl UpscalerEngine {
         inputs: &[&[u8]],
         w: usize,
         h: usize,
+        tile_opt: TileSizeOption,
         outputs: &mut [Vec<u8>],
     ) -> Result<(usize, usize)> {
         ensure!(
@@ -201,9 +202,8 @@ impl UpscalerEngine {
             out.resize(out_frame_bytes, 0);
         }
 
-        // Direct single-dispatch path for small/medium frames; heavier Transformer models
-        // use smaller tiles in FP32 to cap peak VRAM on 16 GB GPUs.
-        let max_direct_pixels = if loaded.preset.is_heavy_transformer() {
+        let max_tile = tile_opt.max_tile_px(loaded.preset.is_heavy_transformer());
+        let max_direct_pixels = if max_tile <= 256 {
             256 * 256
         } else {
             640 * 512
@@ -218,7 +218,7 @@ impl UpscalerEngine {
             }
         } else {
             for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
-                run_single_tiled(loaded, &mut scratch, inp, w, h, out)?;
+                run_single_tiled(loaded, &mut scratch, inp, w, h, max_tile, out)?;
             }
         }
 
@@ -231,10 +231,16 @@ impl UpscalerEngine {
         input_rgb: &[u8],
         w: usize,
         h: usize,
+        tile_opt: TileSizeOption,
     ) -> Result<(Vec<u8>, usize, usize)> {
         let mut output = Vec::new();
-        let (out_w, out_h) =
-            self.upscale_batch_rgb(&[input_rgb], w, h, std::slice::from_mut(&mut output))?;
+        let (out_w, out_h) = self.upscale_batch_rgb(
+            &[input_rgb],
+            w,
+            h,
+            tile_opt,
+            std::slice::from_mut(&mut output),
+        )?;
         Ok((output, out_w, out_h))
     }
 }
@@ -339,6 +345,7 @@ fn run_single_tiled(
     input_rgb: &[u8],
     w: usize,
     h: usize,
+    max_tile: usize,
     output_rgb: &mut [u8],
 ) -> Result<()> {
     let scale = loaded.scale;
@@ -346,13 +353,8 @@ fn run_single_tiled(
     let out_h = h * scale;
 
     // Choose uniform tile dimensions (multiple of 16) so DirectML reuses compiled GPU kernels.
-    // Heavier Transformer models (DAT, HAT-L, SCUNet) use 256px tiles in FP32 to cap VRAM.
-    let (tile_core, max_tile) = if loaded.preset.is_heavy_transformer() {
-        (224usize, 256usize)
-    } else {
-        (480usize, 512usize)
-    };
     const PAD: usize = 16;
+    let tile_core = max_tile.saturating_sub(2 * PAD).max(64);
     let tile_w = (tile_core + 2 * PAD).min(w + 2 * PAD).next_multiple_of(16).min(max_tile);
     let tile_h = (tile_core + 2 * PAD).min(h + 2 * PAD).next_multiple_of(16).min(max_tile);
     let step_x = tile_w.saturating_sub(2 * PAD).max(64);

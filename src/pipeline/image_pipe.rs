@@ -1,4 +1,4 @@
-use crate::config::{ImageFormat, ProgressEvent, UpscaleRequest};
+use crate::config::{ImageFormat, ProgressEvent, QualityPreset, UpscaleRequest};
 use crate::engine::UpscalerEngine;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::Sender;
@@ -108,8 +108,12 @@ pub fn upscale_image(
         "AI upscaling on GPU ({src_w}×{src_h} → {target_w}×{target_h})..."
     )));
 
-    let (ai_rgb, ai_w, ai_h) =
-        engine.upscale_image_rgb(&rgb_bytes, src_w as usize, src_h as usize)?;
+    let (ai_rgb, ai_w, ai_h) = engine.upscale_image_rgb(
+        &rgb_bytes,
+        src_w as usize,
+        src_h as usize,
+        request.advanced.tile_size,
+    )?;
 
     if cancel.load(Ordering::Relaxed) {
         bail!("Cancelled");
@@ -159,6 +163,7 @@ pub fn upscale_image(
             target_h,
             ColorType::Rgba8,
             request.image_format,
+            request.advanced.quality,
         )?;
     } else {
         save_image(
@@ -168,6 +173,7 @@ pub fn upscale_image(
             target_h,
             ColorType::Rgb8,
             request.image_format,
+            request.advanced.quality,
         )?;
     }
 
@@ -182,6 +188,7 @@ fn save_image(
     h: u32,
     color: ColorType,
     format: ImageFormat,
+    quality: QualityPreset,
 ) -> Result<()> {
     let file = File::create(path)
         .with_context(|| format!("Failed to create output file {}", path.display()))?;
@@ -189,11 +196,12 @@ fn save_image(
 
     match format {
         ImageFormat::Png => {
-            let encoder = PngEncoder::new_with_quality(
-                &mut writer,
-                CompressionType::Fast,
-                PngFilter::Sub,
-            );
+            let compression = match quality {
+                QualityPreset::High => CompressionType::Fast,
+                QualityPreset::Balanced => CompressionType::Default,
+                QualityPreset::Compact => CompressionType::Best,
+            };
+            let encoder = PngEncoder::new_with_quality(&mut writer, compression, PngFilter::Sub);
             encoder
                 .write_image(pixels, w, h, color.into())
                 .context("PNG encoding failed")?;
@@ -202,7 +210,7 @@ fn save_image(
             if color != ColorType::Rgb8 {
                 bail!("JPEG output does not support alpha channel");
             }
-            let mut encoder = JpegEncoder::new_with_quality(&mut writer, 95);
+            let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality.jpeg_quality());
             encoder
                 .encode(pixels, w, h, color.into())
                 .context("JPEG encoding failed")?;

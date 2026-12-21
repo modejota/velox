@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ impl MediaKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetResolution {
     Scale1x,
     Scale2x,
@@ -94,7 +95,7 @@ fn fit_short_side(src_w: u32, src_h: u32, target_short_side: u32) -> (u32, u32) 
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageFormat {
     Png,
     WebP,
@@ -121,7 +122,7 @@ impl ImageFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
     H264,
     H265,
@@ -146,7 +147,7 @@ impl VideoCodec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetFps {
     Original,
     Fps60,
@@ -181,7 +182,32 @@ impl TargetFps {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceIntensity {
+    Light,
+    Balanced,
+    Heavy,
+}
+
+impl ResourceIntensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "LIGHT",
+            Self::Balanced => "BALANCED",
+            Self::Heavy => "HEAVY",
+        }
+    }
+
+    pub fn vram_hint(self) -> &'static str {
+        match self {
+            Self::Light => "Low VRAM · Real-time video",
+            Self::Balanced => "Medium VRAM · Crisp detail",
+            Self::Heavy => "High VRAM · Transformer quality",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ModelPreset {
     /// RealESR-General-x4v3 (SRVGGNetCompact FP16) — ~2.3 MB, fastest real-time speed
     FastV3,
@@ -231,6 +257,37 @@ impl ModelPreset {
             Self::UltraX4 => "CLASSIC · 4×",
             Self::AnimeX4 => "ANIME · 4×",
             Self::ScuNetDenoise => "DENOISE · 1×",
+        }
+    }
+
+    pub fn intensity(self) -> ResourceIntensity {
+        match self {
+            Self::FastV3 => ResourceIntensity::Light,
+            Self::UltraSharpV2 | Self::UltraX4 | Self::AnimeX4 => ResourceIntensity::Balanced,
+            Self::NomosDat | Self::NomosHatL | Self::ScuNetDenoise => ResourceIntensity::Heavy,
+        }
+    }
+
+    pub fn approx_size_mb(self) -> f32 {
+        match self {
+            Self::FastV3 => 2.3,
+            Self::UltraX4 | Self::AnimeX4 => 33.0,
+            Self::UltraSharpV2 => 51.8,
+            Self::NomosDat => 89.9,
+            Self::ScuNetDenoise => 91.3,
+            Self::NomosHatL => 162.0,
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::FastV3 => "Compact FP16 CNN. Ideal for high-FPS video and instant previews.",
+            Self::UltraSharpV2 => "Natural texture upscale with light noise & artifact cleanup.",
+            Self::NomosDat => "Dual Aggregation Transformer. Strong H.264/JPEG restoration.",
+            Self::NomosHatL => "Flagship Hybrid Attention Transformer. Maximum detail, slowest.",
+            Self::UltraX4 => "Classic RRDBNet FP16 photographic 4× super-resolution.",
+            Self::AnimeX4 => "Tuned for crisp line-art, cel shading, and 2D animation.",
+            Self::ScuNetDenoise => "1× Swin-Conv-UNet blind denoiser & compression cleaner.",
         }
     }
 
@@ -285,6 +342,142 @@ impl ModelPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TileSizeOption {
+    #[default]
+    Auto,
+    Px256,
+    Px512,
+}
+
+impl TileSizeOption {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Px256, Self::Px512];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Px256 => "256",
+            Self::Px512 => "512",
+        }
+    }
+
+    pub fn max_tile_px(self, is_heavy_transformer: bool) -> usize {
+        match self {
+            Self::Auto => {
+                if is_heavy_transformer {
+                    256
+                } else {
+                    512
+                }
+            }
+            Self::Px256 => 256,
+            Self::Px512 => 512,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum QualityPreset {
+    High,
+    #[default]
+    Balanced,
+    Compact,
+}
+
+impl QualityPreset {
+    pub const ALL: [Self; 3] = [Self::High, Self::Balanced, Self::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Balanced => "BAL",
+            Self::Compact => "SMALL",
+        }
+    }
+
+    pub fn jpeg_quality(self) -> u8 {
+        match self {
+            Self::High => 98,
+            Self::Balanced => 93,
+            Self::Compact => 84,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioMode {
+    #[default]
+    Copy,
+    Mute,
+}
+
+impl AudioMode {
+    pub const ALL: [Self; 2] = [Self::Copy, Self::Mute];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "COPY",
+            Self::Mute => "MUTE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdvancedOptions {
+    pub tile_size: TileSizeOption,
+    pub quality: QualityPreset,
+    pub audio: AudioMode,
+    pub output_dir: Option<PathBuf>,
+}
+
+/// Persisted user preferences stored in `%LOCALAPPDATA%\velox\settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub resolution: TargetResolution,
+    pub image_format: ImageFormat,
+    pub video_codec: VideoCodec,
+    pub target_fps: TargetFps,
+    pub model: ModelPreset,
+    pub advanced: AdvancedOptions,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            resolution: TargetResolution::Scale4x,
+            image_format: ImageFormat::Png,
+            video_codec: VideoCodec::H265,
+            target_fps: TargetFps::Original,
+            model: ModelPreset::FastV3,
+            advanced: AdvancedOptions::default(),
+        }
+    }
+}
+
+impl AppSettings {
+    fn path() -> PathBuf {
+        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("velox").join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub path: PathBuf,
@@ -314,6 +507,7 @@ pub struct UpscaleRequest {
     pub video_codec: VideoCodec,
     pub target_fps: TargetFps,
     pub model: ModelPreset,
+    pub advanced: AdvancedOptions,
 }
 
 impl UpscaleRequest {
@@ -338,7 +532,12 @@ impl UpscaleRequest {
         } else {
             ""
         };
-        let parent = self.media.path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = self
+            .advanced
+            .output_dir
+            .as_deref()
+            .or_else(|| self.media.path.parent())
+            .unwrap_or_else(|| Path::new("."));
         parent.join(format!("{stem}_velox_{suffix}{fps_tag}.{ext}"))
     }
 }
@@ -377,10 +576,16 @@ pub enum ProgressEvent {
         fps: f64,
         elapsed_secs: f64,
     },
+    BatchItemStarted {
+        index: usize,
+        total: usize,
+        filename: String,
+    },
     Finished {
         output_path: PathBuf,
         elapsed_secs: f64,
         avg_fps: Option<f64>,
+        completed_count: usize,
     },
     Cancelled,
     Failed(String),
@@ -444,7 +649,11 @@ mod tests {
             video_codec: VideoCodec::H265,
             target_fps: TargetFps::Fps60,
             model: ModelPreset::FastV3,
+            advanced: AdvancedOptions {
+                output_dir: Some(PathBuf::from("C:/out")),
+                ..AdvancedOptions::default()
+            },
         };
-        assert_eq!(req.output_path(), PathBuf::from("C:/tmp/clip_velox_4x_60fps.mp4"));
+        assert_eq!(req.output_path(), PathBuf::from("C:/out/clip_velox_4x_60fps.mp4"));
     }
 }
