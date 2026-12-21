@@ -65,10 +65,7 @@ impl RifeInterpolator {
             ));
         }
 
-        let env = ort::init()
-            .with_name("velox")
-            .build()
-            .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
+        let env = crate::engine::shared_ort_env()?;
 
         let session = Session::builder(&env)
             .map_err(|e| anyhow!("Failed to create RIFE session builder: {e}"))?

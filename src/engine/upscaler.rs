@@ -87,10 +87,7 @@ impl UpscalerEngine {
             )));
         }
 
-        let env = ort::init()
-            .with_name("velox")
-            .build()
-            .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
+        let env = crate::engine::shared_ort_env()?;
 
         // DirectML requires memory_pattern = false and sequential execution for optimal GPU scheduling
         let session = Session::builder(&env)
