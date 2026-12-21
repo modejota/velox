@@ -1,6 +1,6 @@
 use crate::config::{
-    AudioMode, ModelPreset, ProgressEvent, QualityPreset, SystemCaps, TargetResolution,
-    TileSizeOption, UpscaleRequest,
+    AudioMode, ModelPreset, ModelSelection, ProgressEvent, QualityPreset, SystemCaps,
+    TargetResolution, TileSizeOption, UpscaleRequest,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::image_pipe::resize_rgb24_simd_into;
@@ -40,7 +40,8 @@ pub fn upscale_video(
     let (target_w, target_h) = request.resolution.compute_dims(src_w, src_h, true);
     // Pure frame interpolation mode (1× scale with non-denoise model + FPS boost): skip SR model!
     let skip_upscaler = request.resolution == TargetResolution::Scale1x
-        && request.model != ModelPreset::ScuNetDenoise
+        && request.model != ModelSelection::Preset(ModelPreset::ScuNetDenoise)
+        && request.model.native_scale() != 1
         && target_fps.is_some();
 
     if target_fps.is_some() {
@@ -51,7 +52,7 @@ pub fn upscale_video(
     }
 
     if !skip_upscaler {
-        engine.load_model(request.model, Some(progress_tx), cancel)?;
+        engine.load_model(&request.model, Some(progress_tx), cancel)?;
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Cancelled");
         }

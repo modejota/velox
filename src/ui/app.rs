@@ -1,17 +1,21 @@
 use crate::config::{
     AdvancedOptions, AppSettings, AudioMode, ImageFormat, MediaInfo, MediaKind, ModelPreset,
-    ProgressEvent, QualityPreset, ResourceIntensity, SystemCaps, TargetFps, TargetResolution,
-    TileSizeOption, UpscaleRequest, VideoCodec,
+    ModelSelection, ProgressEvent, QualityPreset, ResourceIntensity, SystemCaps, TargetFps,
+    TargetResolution, ThemeMode, TileSizeOption, UpscaleRequest, VideoCodec,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
-use crate::models::{cached_models_summary, is_model_cached, models_dir};
+use crate::models::{
+    cached_models_summary, discover_custom_models, install_custom_model, is_model_cached,
+    models_dir,
+};
 use crate::pipeline;
 use crate::pipeline::probe::{detect_system_caps, probe_media};
-use crate::ui::theme::{self, c};
+use crate::ui::theme::{Palette, c};
 use crossbeam_channel::{TryRecvError, unbounded};
 use gpui::{
-    Context, ExternalPaths, FontWeight, ObjectFit, PathPromptOptions, Render, SharedString, Window,
-    WindowControlArea, div, img, prelude::*, px, relative,
+    Context, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, PathPromptOptions, Render, SharedString, Window, WindowControlArea,
+    div, img, prelude::*, px, relative,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,10 +24,13 @@ use std::time::Duration;
 
 const FONT_SANS: &str = "Space Grotesk";
 const FONT_MONO: &str = "JetBrains Mono";
+const COMPARE_VIEW_WIDTH: f32 = 372.0;
+const COMPARE_VIEW_LEFT_OFFSET: f32 = 24.0;
 
 #[derive(Debug, Clone)]
 enum JobState {
     Idle,
+    Notice(String),
     Running {
         status: String,
         batch_label: Option<String>,
@@ -34,7 +41,9 @@ enum JobState {
         elapsed_secs: f64,
     },
     Done {
+        source_path: Option<PathBuf>,
         output_path: PathBuf,
+        is_single_image: bool,
         elapsed_secs: f64,
         avg_fps: Option<f64>,
         completed_count: usize,
@@ -43,32 +52,44 @@ enum JobState {
 }
 
 pub struct VeloxApp {
+    focus_handle: FocusHandle,
     engine: Arc<UpscalerEngine>,
     rife: Arc<RifeInterpolator>,
     caps: SystemCaps,
+    theme: ThemeMode,
     queue: Vec<MediaInfo>,
+    custom_models: Vec<PathBuf>,
     resolution: TargetResolution,
     image_format: ImageFormat,
     video_codec: VideoCodec,
     target_fps: TargetFps,
-    model: ModelPreset,
+    model: ModelSelection,
     advanced: AdvancedOptions,
     model_menu_open: bool,
     model_info_open: bool,
     advanced_open: bool,
+    compare_open: bool,
+    compare_split: f32,
     job_state: JobState,
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl VeloxApp {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let caps = detect_system_caps();
         let saved = AppSettings::load();
+        let custom_models = discover_custom_models();
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
         Self {
+            focus_handle,
             engine: Arc::new(UpscalerEngine::new()),
             rife: Arc::new(RifeInterpolator::new()),
             caps,
+            theme: saved.theme,
             queue: Vec::new(),
+            custom_models,
             resolution: saved.resolution,
             image_format: saved.image_format,
             video_codec: saved.video_codec,
@@ -78,21 +99,34 @@ impl VeloxApp {
             model_menu_open: false,
             model_info_open: false,
             advanced_open: false,
+            compare_open: false,
+            compare_split: 0.5,
             job_state: JobState::Idle,
             cancel_flag: None,
         }
     }
 
+    fn palette(&self) -> Palette {
+        Palette::for_mode(self.theme)
+    }
+
     fn persist_settings(&self) {
         let settings = AppSettings {
+            theme: self.theme,
             resolution: self.resolution,
             image_format: self.image_format,
             video_codec: self.video_codec,
             target_fps: self.target_fps,
-            model: self.model,
+            model: self.model.clone(),
             advanced: self.advanced.clone(),
         };
         settings.save();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggle();
+        self.persist_settings();
+        cx.notify();
     }
 
     fn is_running(&self) -> bool {
@@ -109,10 +143,48 @@ impl VeloxApp {
         }
         self.model_menu_open = false;
         self.model_info_open = false;
+        self.compare_open = false;
 
-        let mut loaded = Vec::with_capacity(paths.len());
-        let mut last_err = None;
+        // Check if the user dropped custom `.onnx` model file(s)
+        let mut installed_model: Option<PathBuf> = None;
+        let mut media_paths = Vec::new();
         for p in paths {
+            let is_onnx = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+            if is_onnx {
+                match install_custom_model(p) {
+                    Ok(dest) => installed_model = Some(dest),
+                    Err(e) => {
+                        self.job_state = JobState::Error(format!("{e}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                media_paths.push(p);
+            }
+        }
+
+        if let Some(dest) = installed_model {
+            self.custom_models = discover_custom_models();
+            self.model = ModelSelection::Custom(dest.clone());
+            self.persist_settings();
+            if media_paths.is_empty() {
+                let name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("custom.onnx");
+                self.job_state = JobState::Notice(format!("INSTALLED CUSTOM MODEL · {name}"));
+                cx.notify();
+                return;
+            }
+        }
+
+        let mut loaded = Vec::with_capacity(media_paths.len());
+        let mut last_err = None;
+        for p in media_paths {
             match probe_media(p) {
                 Ok(info) => loaded.push(info),
                 Err(e) => last_err = Some(e),
@@ -138,7 +210,7 @@ impl VeloxApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select Images or Videos".into()),
+            prompt: Some("Select Images, Videos, or Custom .onnx Models".into()),
         });
 
         cx.spawn(async move |this, cx| {
@@ -191,6 +263,55 @@ impl VeloxApp {
                 cx.notify();
             }
         }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                if self.compare_open {
+                    self.compare_open = false;
+                    cx.notify();
+                } else if self.model_menu_open || self.model_info_open {
+                    self.model_menu_open = false;
+                    self.model_info_open = false;
+                    cx.notify();
+                } else if self.is_running() {
+                    self.cancel_upscale(cx);
+                }
+            }
+            "enter" => {
+                if !self.compare_open && !self.is_running() && !self.queue.is_empty() {
+                    self.start_upscale(cx);
+                }
+            }
+            "left" => {
+                if self.compare_open {
+                    self.compare_split = (self.compare_split - 0.05).clamp(0.05, 0.95);
+                    cx.notify();
+                } else if !self.queue.is_empty() {
+                    self.step_resolution(-1, cx);
+                }
+            }
+            "right" => {
+                if self.compare_open {
+                    self.compare_split = (self.compare_split + 0.05).clamp(0.05, 0.95);
+                    cx.notify();
+                } else if !self.queue.is_empty() {
+                    self.step_resolution(1, cx);
+                }
+            }
+            "t" => {
+                self.toggle_theme(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn update_compare_split(&mut self, window_x: f32, cx: &mut Context<Self>) {
+        let ratio = ((window_x - COMPARE_VIEW_LEFT_OFFSET) / COMPARE_VIEW_WIDTH).clamp(0.04, 0.96);
+        self.compare_split = ratio;
+        cx.notify();
     }
 
     fn handle_progress_event(&mut self, ev: ProgressEvent) -> bool {
@@ -275,8 +396,16 @@ impl VeloxApp {
                 avg_fps,
                 completed_count,
             } => {
+                let single_img = self.queue.len() == 1
+                    && self
+                        .queue
+                        .first()
+                        .is_some_and(|m| m.kind == MediaKind::Image);
+                let source_path = self.queue.first().map(|m| m.path.clone());
                 self.job_state = JobState::Done {
+                    source_path,
                     output_path,
+                    is_single_image: single_img,
                     elapsed_secs,
                     avg_fps,
                     completed_count,
@@ -304,6 +433,7 @@ impl VeloxApp {
 
         self.model_menu_open = false;
         self.model_info_open = false;
+        self.compare_open = false;
 
         let requests: Vec<UpscaleRequest> = self
             .queue
@@ -315,7 +445,7 @@ impl VeloxApp {
                 image_format: self.image_format,
                 video_codec: self.video_codec,
                 target_fps: self.target_fps,
-                model: self.model,
+                model: self.model.clone(),
                 advanced: self.advanced.clone(),
             })
             .collect();
@@ -400,7 +530,7 @@ impl VeloxApp {
         cx.notify();
     }
 
-    fn render_titlebar(&self) -> impl IntoElement {
+    fn render_titlebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(px(44.0))
             .w_full()
@@ -420,34 +550,62 @@ impl VeloxApp {
                     .font_family(FONT_MONO)
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(theme::INK))
+                    .text_color(c(p.ink))
                     .child("V E L O X"),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .gap(px(2.0))
+                    // Paper / Obsidian theme toggle
+                    .child(
+                        div()
+                            .id("theme-toggle-btn")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .mr(px(4.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(c(p.hairline))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(c(p.muted))
+                            .hover(|s| {
+                                s.bg(c(p.surface_bg))
+                                    .border_color(c(p.ink))
+                                    .text_color(c(p.ink))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_theme(cx);
+                            }))
+                            .child(self.theme.label()),
+                    )
                     .child(
                         div()
                             .id("win-minimize-btn")
-                            .w(px(44.0))
+                            .w(px(40.0))
                             .h(px(36.0))
                             .rounded(px(4.0))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(c(theme::MUTED))
-                            .hover(|s| s.bg(c(theme::SURFACE_BG)).text_color(c(theme::INK)))
+                            .text_color(c(p.muted))
+                            .hover(|s| s.bg(c(p.surface_bg)).text_color(c(p.ink)))
                             .on_click(|_, window, _| {
                                 window.minimize_window();
                             })
-                            .child(div().w(px(10.0)).h(px(1.5)).bg(c(theme::MUTED))),
+                            .child(div().w(px(10.0)).h(px(1.5)).bg(c(p.muted))),
                     )
                     .child(
                         div()
                             .id("win-close-btn")
-                            .w(px(44.0))
+                            .w(px(40.0))
                             .h(px(36.0))
                             .rounded(px(4.0))
                             .cursor_pointer()
@@ -456,8 +614,8 @@ impl VeloxApp {
                             .justify_center()
                             .font_family(FONT_SANS)
                             .text_size(px(16.0))
-                            .text_color(c(theme::MUTED))
-                            .hover(|s| s.bg(c(theme::SURFACE_BG)).text_color(c(theme::INK)))
+                            .text_color(c(p.muted))
+                            .hover(|s| s.bg(c(p.surface_bg)).text_color(c(p.ink)))
                             .on_click(|_, window, _| {
                                 window.remove_window();
                             })
@@ -466,7 +624,181 @@ impl VeloxApp {
             )
     }
 
-    fn render_drop_zone(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_compare_overlay(
+        &self,
+        p: Palette,
+        before_path: &Path,
+        after_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let split = self.compare_split;
+        let pct = (split * 100.0).round() as u32;
+        let before_width = COMPARE_VIEW_WIDTH * split;
+
+        div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .pt(px(4.0))
+            .px(px(24.0))
+            .pb(px(20.0))
+            // Header bar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .font_family(FONT_MONO)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(c(p.muted))
+                            .child(format!("BEFORE / AFTER · {pct}%")),
+                    )
+                    .child(
+                        div()
+                            .id("close-compare-btn")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(c(p.ink))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(c(p.ink))
+                            .hover(|s| s.bg(c(p.surface_bg)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compare_open = false;
+                                cx.notify();
+                            }))
+                            .child("CLOSE (ESC)"),
+                    ),
+            )
+            // Interactive split-slider viewport
+            .child(
+                div()
+                    .id("compare-viewport")
+                    .relative()
+                    .w(px(COMPARE_VIEW_WIDTH))
+                    .flex_1()
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(c(p.ink))
+                    .bg(c(p.surface_bg))
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                            let x: f32 = ev.position.x.into();
+                            this.update_compare_split(x, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            let x: f32 = ev.position.x.into();
+                            this.update_compare_split(x, cx);
+                        }
+                    }))
+                    // Base layer: AFTER (Enhanced) full width
+                    .child(
+                        img(after_path.to_path_buf())
+                            .w(px(COMPARE_VIEW_WIDTH))
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    // Clipped left layer: BEFORE (Original)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .w(px(before_width))
+                            .overflow_hidden()
+                            .bg(c(p.surface_bg))
+                            .child(
+                                img(before_path.to_path_buf())
+                                    .w(px(COMPARE_VIEW_WIDTH))
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    // Vertical split divider handle
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(before_width - 1.0))
+                            .w(px(2.0))
+                            .bg(c(p.ink))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(34.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(p.ink))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(c(p.paper_bg))
+                                    .child("↔"),
+                            ),
+                    )
+                    // Corner BEFORE / AFTER tags
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(10.0))
+                            .left(px(10.0))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(c(p.paper_bg))
+                            .border_1()
+                            .border_color(c(p.ink))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(c(p.ink))
+                            .child("BEFORE"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(10.0))
+                            .right(px(10.0))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(c(p.ink))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(c(p.paper_bg))
+                            .child("AFTER"),
+                    ),
+            )
+            // Hint bar
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(c(p.muted))
+                    .child("DRAG OR USE ← / → KEYS TO SCRUB"),
+            )
+    }
+
+    fn render_drop_zone(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = self.is_running();
 
         if let Some(media) = self.primary_media() {
@@ -523,8 +855,8 @@ impl VeloxApp {
                     .rounded(px(3.0))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(c(theme::INK))
-                    .bg(c(theme::PAPER_BG))
+                    .border_color(c(p.ink))
+                    .bg(c(p.paper_bg))
                     .child(
                         img(thumb.clone())
                             .w_full()
@@ -539,14 +871,14 @@ impl VeloxApp {
                     .flex_shrink_0()
                     .rounded(px(3.0))
                     .border_1()
-                    .border_color(c(theme::INK))
-                    .bg(c(theme::PAPER_BG))
+                    .border_color(c(p.ink))
+                    .bg(c(p.paper_bg))
                     .flex()
                     .items_center()
                     .justify_center()
                     .font_family(FONT_MONO)
                     .text_size(px(10.0))
-                    .text_color(c(theme::MUTED))
+                    .text_color(c(p.muted))
                     .child(if is_video { "VID" } else { "IMG" })
                     .into_any_element()
             };
@@ -557,7 +889,7 @@ impl VeloxApp {
                 .w_full()
                 .h(px(164.0))
                 .flex_shrink_0()
-                .bg(c(theme::SURFACE_BG))
+                .bg(c(p.surface_bg))
                 .rounded(px(4.0))
                 .pt(px(20.0))
                 .pb(px(16.0))
@@ -569,10 +901,10 @@ impl VeloxApp {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                     this.load_paths(paths.paths(), cx);
                 }))
-                .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(c(theme::SURFACE_HOVER)))
-                .child(corner_tl())
-                .child(corner_bl())
-                .child(corner_br())
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(c(p.surface_hover)))
+                .child(corner_tl(p))
+                .child(corner_bl(p))
+                .child(corner_br(p))
                 .child(
                     div()
                         .flex()
@@ -591,7 +923,7 @@ impl VeloxApp {
                                     div()
                                         .font_family(FONT_MONO)
                                         .text_size(px(10.0))
-                                        .text_color(c(theme::MUTED))
+                                        .text_color(c(p.muted))
                                         .truncate()
                                         .child(kind_overline),
                                 )
@@ -599,7 +931,7 @@ impl VeloxApp {
                                     div()
                                         .text_size(px(17.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(theme::INK))
+                                        .text_color(c(p.ink))
                                         .truncate()
                                         .child(media.filename().into_owned()),
                                 ),
@@ -617,14 +949,15 @@ impl VeloxApp {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(16.0))
-                                    .text_color(c(theme::MUTED))
-                                    .hover(|s| {
-                                        s.bg(c(theme::SURFACE_HOVER)).text_color(c(theme::INK))
+                                    .text_color(c(p.muted))
+                                    .hover(move |s| {
+                                        s.bg(c(p.surface_hover)).text_color(c(p.ink))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.queue.clear();
                                         this.model_menu_open = false;
                                         this.model_info_open = false;
+                                        this.compare_open = false;
                                         this.job_state = JobState::Idle;
                                         cx.notify();
                                     }))
@@ -638,17 +971,18 @@ impl VeloxApp {
                         .flex_col()
                         .mr(px(12.0))
                         .border_t_1()
-                        .border_color(c(theme::INK))
+                        .border_color(c(p.ink))
                         .font_family(FONT_MONO)
                         .text_size(px(11.0))
-                        .text_color(c(theme::INK))
+                        .text_color(c(p.ink))
                         .child(spec_row(
+                            p,
                             "Resolution",
                             format!("{} × {}", media.width, media.height),
                             format!("{out_w} × {out_h}"),
                             true,
                         ))
-                        .child(spec_row(row2_label, row2_left, row2_right, false)),
+                        .child(spec_row(p, row2_label, row2_left, row2_right, false)),
                 )
                 .into_any_element()
         } else {
@@ -658,7 +992,7 @@ impl VeloxApp {
                 .w_full()
                 .h(px(208.0))
                 .flex_shrink_0()
-                .bg(c(theme::SURFACE_BG))
+                .bg(c(p.surface_bg))
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .flex()
@@ -666,37 +1000,42 @@ impl VeloxApp {
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .hover(|s| s.bg(c(theme::SURFACE_HOVER)))
+                .hover(move |s| s.bg(c(p.surface_hover)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.browse_files(cx);
                 }))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                     this.load_paths(paths.paths(), cx);
                 }))
-                .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(c(theme::SURFACE_HOVER)))
-                .child(corner_tl())
-                .child(corner_tr())
-                .child(corner_bl())
-                .child(corner_br())
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(c(p.surface_hover)))
+                .child(corner_tl(p))
+                .child(corner_tr(p))
+                .child(corner_bl(p))
+                .child(corner_br(p))
                 .child(
                     div()
                         .text_size(px(24.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(theme::INK))
+                        .text_color(c(p.ink))
                         .child("Drop files"),
                 )
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(11.0))
-                        .text_color(c(theme::MUTED))
-                        .child("IMAGE OR VIDEO · CLICK TO BROWSE"),
+                        .text_color(c(p.muted))
+                        .child("IMAGE · VIDEO · .ONNX  —  CLICK TO BROWSE"),
                 )
                 .into_any_element()
         }
     }
 
-    fn render_controls(&self, media: &MediaInfo, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_controls(
+        &self,
+        p: Palette,
+        media: &MediaInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_video = media.kind == MediaKind::Video;
         let is_running = self.is_running();
         let (out_w, out_h) = self
@@ -719,7 +1058,18 @@ impl VeloxApp {
             TargetResolution::P1080 | TargetResolution::P1440 => 50.0,
         };
 
-        let cached = is_model_cached(self.model);
+        let cached = is_model_cached(&self.model);
+
+        let mut all_models: Vec<ModelSelection> = ModelPreset::ALL
+            .into_iter()
+            .map(ModelSelection::Preset)
+            .collect();
+        all_models.extend(
+            self.custom_models
+                .iter()
+                .cloned()
+                .map(ModelSelection::Custom),
+        );
 
         div()
             .flex()
@@ -733,7 +1083,7 @@ impl VeloxApp {
                     .mt(px(14.0))
                     .pb(px(6.0))
                     .border_b_1()
-                    .border_color(c(theme::HAIRLINE))
+                    .border_color(c(p.hairline))
                     .child(
                         div()
                             .flex()
@@ -741,10 +1091,10 @@ impl VeloxApp {
                             .justify_between()
                             .font_family(FONT_MONO)
                             .text_size(px(11.0))
-                            .child(div().text_color(c(theme::MUTED)).child("01 SCALE"))
+                            .child(div().text_color(c(p.muted)).child("01 SCALE"))
                             .child(
                                 div()
-                                    .text_color(c(theme::INK))
+                                    .text_color(c(p.ink))
                                     .child(format!("{out_w} × {out_h}")),
                             ),
                     )
@@ -761,21 +1111,20 @@ impl VeloxApp {
                                     .h(px(42.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(c(theme::HAIRLINE))
+                                    .border_color(c(p.hairline))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(20.0))
                                     .text_color(if can_step_down {
-                                        c(theme::INK)
+                                        c(p.ink)
                                     } else {
-                                        c(theme::TICK_INACTIVE)
+                                        c(p.tick_inactive)
                                     })
                                     .when(can_step_down, |d| {
                                         d.cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(c(theme::SURFACE_BG))
-                                                    .border_color(c(theme::INK))
+                                            .hover(move |s| {
+                                                s.bg(c(p.surface_bg)).border_color(c(p.ink))
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.step_resolution(-1, cx);
@@ -787,7 +1136,7 @@ impl VeloxApp {
                                 div()
                                     .text_size(px(dial_font_size))
                                     .font_weight(FontWeight::LIGHT)
-                                    .text_color(c(theme::INK))
+                                    .text_color(c(p.ink))
                                     .child(dial_text),
                             )
                             .child(
@@ -797,21 +1146,20 @@ impl VeloxApp {
                                     .h(px(42.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(c(theme::HAIRLINE))
+                                    .border_color(c(p.hairline))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(20.0))
                                     .text_color(if can_step_up {
-                                        c(theme::INK)
+                                        c(p.ink)
                                     } else {
-                                        c(theme::TICK_INACTIVE)
+                                        c(p.tick_inactive)
                                     })
                                     .when(can_step_up, |d| {
                                         d.cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(c(theme::SURFACE_BG))
-                                                    .border_color(c(theme::INK))
+                                            .hover(move |s| {
+                                                s.bg(c(p.surface_bg)).border_color(c(p.ink))
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.step_resolution(1, cx);
@@ -843,14 +1191,10 @@ impl VeloxApp {
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if active {
-                                        c(theme::INK)
-                                    } else {
-                                        c(theme::MUTED)
-                                    })
+                                    .text_color(if active { c(p.ink) } else { c(p.muted) })
                                     .when(!is_running, |d| {
                                         d.cursor_pointer()
-                                            .hover(|s| s.text_color(c(theme::INK)))
+                                            .hover(move |s| s.text_color(c(p.ink)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !this.is_running() {
                                                     this.resolution = res;
@@ -860,9 +1204,9 @@ impl VeloxApp {
                                             }))
                                     })
                                     .child(div().w(px(1.5)).h(px(7.0)).bg(if active {
-                                        c(theme::INK)
+                                        c(p.ink)
                                     } else {
-                                        c(theme::TICK_INACTIVE)
+                                        c(p.tick_inactive)
                                     }))
                                     .child(label)
                             })),
@@ -877,12 +1221,12 @@ impl VeloxApp {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(c(theme::HAIRLINE))
+                    .border_color(c(p.hairline))
                     .child(
                         div()
                             .font_family(FONT_MONO)
                             .text_size(px(11.0))
-                            .text_color(c(theme::MUTED))
+                            .text_color(c(p.muted))
                             .child(if is_video { "02 ENCODER" } else { "02 FORMAT" }),
                     )
                     .child(if is_video {
@@ -893,6 +1237,7 @@ impl VeloxApp {
                             .children(VideoCodec::ALL.into_iter().map(|codec| {
                                 let active = self.video_codec == codec;
                                 segment_chip(
+                                    p,
                                     SharedString::from(format!("codec-{}", codec.label())),
                                     codec.label(),
                                     active,
@@ -918,6 +1263,7 @@ impl VeloxApp {
                                 let active = self.image_format == fmt;
                                 let label = fmt.label().to_ascii_uppercase();
                                 segment_chip(
+                                    p,
                                     SharedString::from(format!("fmt-{label}")),
                                     label,
                                     active,
@@ -946,12 +1292,12 @@ impl VeloxApp {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(c(theme::HAIRLINE))
+                    .border_color(c(p.hairline))
                     .child(
                         div()
                             .font_family(FONT_MONO)
                             .text_size(px(11.0))
-                            .text_color(c(theme::MUTED))
+                            .text_color(c(p.muted))
                             .child("03 MODEL"),
                     )
                     .child(
@@ -964,10 +1310,11 @@ impl VeloxApp {
                                     .id("model-select-btn")
                                     .h(px(30.0))
                                     .min_w(px(176.0))
+                                    .max_w(px(210.0))
                                     .pl(px(10.0))
                                     .pr(px(10.0))
                                     .border_1()
-                                    .border_color(c(theme::INK))
+                                    .border_color(c(p.ink))
                                     .rounded(px(4.0))
                                     .flex()
                                     .items_center()
@@ -975,11 +1322,12 @@ impl VeloxApp {
                                     .gap(px(8.0))
                                     .font_family(FONT_MONO)
                                     .text_size(px(11.0))
-                                    .text_color(c(theme::INK))
+                                    .text_color(c(p.ink))
                                     .when(!is_running, |d| {
                                         d.cursor_pointer()
-                                            .hover(|s| s.bg(c(theme::SURFACE_BG)))
+                                            .hover(move |s| s.bg(c(p.surface_bg)))
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.custom_models = discover_custom_models();
                                                 this.model_menu_open = !this.model_menu_open;
                                                 if this.model_menu_open {
                                                     this.model_info_open = false;
@@ -992,12 +1340,16 @@ impl VeloxApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(7.0))
-                                            .child(intensity_dot(self.model.intensity()))
-                                            .child(self.model.label().to_ascii_uppercase()),
+                                            .overflow_hidden()
+                                            .child(intensity_dot(p, self.model.intensity()))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .child(self.model.display_label()),
+                                            ),
                                     )
                                     .child(if self.model_menu_open { "▴" } else { "▾" }),
                             )
-                            // External "?" resource intensity tooltip button
                             .child(
                                 div()
                                     .id("model-info-btn")
@@ -1006,14 +1358,14 @@ impl VeloxApp {
                                     .rounded(px(4.0))
                                     .border_1()
                                     .border_color(if self.model_info_open {
-                                        c(theme::INK)
+                                        c(p.ink)
                                     } else {
-                                        c(theme::HAIRLINE)
+                                        c(p.hairline)
                                     })
                                     .bg(if self.model_info_open {
-                                        c(theme::INK)
+                                        c(p.ink)
                                     } else {
-                                        c(theme::PAPER_BG)
+                                        c(p.paper_bg)
                                     })
                                     .cursor_pointer()
                                     .flex()
@@ -1023,17 +1375,17 @@ impl VeloxApp {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if self.model_info_open {
-                                        c(theme::PAPER_BG)
+                                        c(p.paper_bg)
                                     } else {
-                                        c(theme::MUTED)
+                                        c(p.muted)
                                     })
-                                    .hover(|s| {
+                                    .hover(move |s| {
                                         if self.model_info_open {
                                             s
                                         } else {
-                                            s.border_color(c(theme::INK))
-                                                .bg(c(theme::SURFACE_BG))
-                                                .text_color(c(theme::INK))
+                                            s.border_color(c(p.ink))
+                                                .bg(c(p.surface_bg))
+                                                .text_color(c(p.ink))
                                         }
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1046,27 +1398,29 @@ impl VeloxApp {
                                     .child("?"),
                             ),
                     )
-                    // Model dropdown menu (with color-coded dots)
+                    // Model dropdown menu (built-in + discovered custom .onnx models)
                     .when(self.model_menu_open && !is_running, |d| {
                         d.child(
                             div()
                                 .absolute()
                                 .right(px(0.0))
                                 .bottom(px(42.0))
-                                .w(px(272.0))
-                                .bg(c(theme::PAPER_BG))
+                                .w(px(278.0))
+                                .bg(c(p.paper_bg))
                                 .border_1()
-                                .border_color(c(theme::INK))
+                                .border_color(c(p.ink))
                                 .rounded(px(4.0))
                                 .p(px(4.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .children(ModelPreset::ALL.into_iter().map(|preset| {
-                                    let active = self.model == preset;
-                                    let label = preset.label().to_ascii_uppercase();
+                                .children(all_models.into_iter().enumerate().map(|(idx, sel)| {
+                                    let active = self.model == sel;
+                                    let label = sel.display_label();
+                                    let tag = sel.tag();
+                                    let intensity = sel.intensity();
                                     div()
-                                        .id(SharedString::from(format!("model-opt-{label}")))
+                                        .id(SharedString::from(format!("model-opt-{idx}")))
                                         .h(px(30.0))
                                         .px(px(10.0))
                                         .rounded(px(3.0))
@@ -1074,22 +1428,19 @@ impl VeloxApp {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(8.0))
                                         .font_family(FONT_MONO)
-                                        .bg(if active {
-                                            c(theme::INK)
-                                        } else {
-                                            c(theme::PAPER_BG)
-                                        })
+                                        .bg(if active { c(p.ink) } else { c(p.paper_bg) })
                                         .text_color(if active {
-                                            c(theme::PAPER_BG)
+                                            c(p.paper_bg)
                                         } else {
-                                            c(theme::INK)
+                                            c(p.ink)
                                         })
                                         .when(!active, |item| {
-                                            item.hover(|s| s.bg(c(theme::SURFACE_BG)))
+                                            item.hover(move |s| s.bg(c(p.surface_bg)))
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.model = preset;
+                                            this.model = sel.clone();
                                             this.model_menu_open = false;
                                             this.persist_settings();
                                             cx.notify();
@@ -1099,18 +1450,25 @@ impl VeloxApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(7.0))
-                                                .child(intensity_dot(preset.intensity()))
-                                                .child(div().text_size(px(11.0)).child(label)),
+                                                .overflow_hidden()
+                                                .child(intensity_dot(p, intensity))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .truncate()
+                                                        .child(label),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .flex_shrink_0()
+                                                .text_size(px(9.0))
                                                 .text_color(if active {
-                                                    c(theme::SURFACE_BG)
+                                                    c(p.surface_bg)
                                                 } else {
-                                                    c(theme::MUTED)
+                                                    c(p.muted)
                                                 })
-                                                .child(preset.tag()),
+                                                .child(tag),
                                         )
                                 })),
                         )
@@ -1130,9 +1488,9 @@ impl VeloxApp {
                                 .right(px(0.0))
                                 .bottom(px(42.0))
                                 .w(px(312.0))
-                                .bg(c(theme::PAPER_BG))
+                                .bg(c(p.paper_bg))
                                 .border_1()
-                                .border_color(c(theme::INK))
+                                .border_color(c(p.ink))
                                 .rounded(px(4.0))
                                 .p(px(12.0))
                                 .flex()
@@ -1149,20 +1507,20 @@ impl VeloxApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
-                                                .text_size(px(11.5))
+                                                .text_size(px(11.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c(theme::INK))
-                                                .child(intensity_dot(intensity))
+                                                .text_color(c(p.ink))
+                                                .child(intensity_dot(p, intensity))
                                                 .child(format!(
                                                     "{} · {}",
-                                                    self.model.label().to_ascii_uppercase(),
+                                                    self.model.display_label(),
                                                     intensity.label()
                                                 )),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(10.0))
-                                                .text_color(c(theme::MUTED))
+                                                .text_color(c(p.muted))
                                                 .child(format!(
                                                     "{:.1} MB",
                                                     self.model.approx_size_mb()
@@ -1172,7 +1530,7 @@ impl VeloxApp {
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(c(theme::INK))
+                                        .text_color(c(p.ink))
                                         .child(self.model.summary()),
                                 )
                                 .child(
@@ -1180,30 +1538,33 @@ impl VeloxApp {
                                         .font_family(FONT_MONO)
                                         .text_size(px(10.0))
                                         .text_color(if cached {
-                                            c(theme::SUCCESS)
+                                            c(p.success)
                                         } else {
-                                            c(theme::MUTED)
+                                            c(p.muted)
                                         })
                                         .child(format!(
                                             "{} · {cache_badge}",
                                             intensity.vram_hint()
                                         )),
                                 )
-                                // Intensity color legend
                                 .child(
                                     div()
                                         .pt(px(6.0))
                                         .border_t_1()
-                                        .border_color(c(theme::HAIRLINE))
+                                        .border_color(c(p.hairline))
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .font_family(FONT_MONO)
                                         .text_size(px(9.5))
-                                        .text_color(c(theme::MUTED))
-                                        .child(legend_item(ResourceIntensity::Light, "Light"))
-                                        .child(legend_item(ResourceIntensity::Balanced, "Balanced"))
-                                        .child(legend_item(ResourceIntensity::Heavy, "Heavy")),
+                                        .text_color(c(p.muted))
+                                        .child(legend_item(p, ResourceIntensity::Light, "Light"))
+                                        .child(legend_item(
+                                            p,
+                                            ResourceIntensity::Balanced,
+                                            "Balanced",
+                                        ))
+                                        .child(legend_item(p, ResourceIntensity::Heavy, "Heavy")),
                                 ),
                         )
                     }),
@@ -1218,12 +1579,12 @@ impl VeloxApp {
                         .items_center()
                         .justify_between()
                         .border_b_1()
-                        .border_color(c(theme::HAIRLINE))
+                        .border_color(c(p.hairline))
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .text_size(px(11.0))
-                                .text_color(c(theme::MUTED))
+                                .text_color(c(p.muted))
                                 .child("04 INTERPOLATE"),
                         )
                         .child(
@@ -1234,6 +1595,7 @@ impl VeloxApp {
                                 .children(TargetFps::ALL.into_iter().map(|fps_opt| {
                                     let active = self.target_fps == fps_opt;
                                     segment_chip(
+                                        p,
                                         SharedString::from(format!("fps-{}", fps_opt.label())),
                                         fps_opt.label(),
                                         active,
@@ -1253,11 +1615,12 @@ impl VeloxApp {
                 )
             })
             // Collapsible ADVANCED mode toggle + drawer
-            .child(self.render_advanced_section(is_video, is_running, cx))
+            .child(self.render_advanced_section(p, is_video, is_running, cx))
     }
 
     fn render_advanced_section(
         &self,
+        p: Palette,
         is_video: bool,
         is_running: bool,
         cx: &mut Context<Self>,
@@ -1287,8 +1650,8 @@ impl VeloxApp {
                     .justify_between()
                     .font_family(FONT_MONO)
                     .text_size(px(10.5))
-                    .text_color(c(theme::MUTED))
-                    .hover(|s| s.text_color(c(theme::INK)))
+                    .text_color(c(p.muted))
+                    .hover(move |s| s.text_color(c(p.ink)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.advanced_open = !this.advanced_open;
                         this.model_menu_open = false;
@@ -1305,12 +1668,11 @@ impl VeloxApp {
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(4.0))
-                        .bg(c(theme::SURFACE_BG))
+                        .bg(c(p.surface_bg))
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
                         .font_family(FONT_MONO)
-                        // Tile size
                         .child(
                             div()
                                 .flex()
@@ -1319,13 +1681,14 @@ impl VeloxApp {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(c(theme::MUTED))
+                                        .text_color(c(p.muted))
                                         .child("TILE SIZE"),
                                 )
                                 .child(div().flex().gap(px(2.0)).children(
                                     TileSizeOption::ALL.into_iter().map(|tile| {
                                         let active = self.advanced.tile_size == tile;
                                         compact_chip(
+                                            p,
                                             SharedString::from(format!("tile-{}", tile.label())),
                                             tile.label(),
                                             active,
@@ -1343,7 +1706,6 @@ impl VeloxApp {
                                     }),
                                 )),
                         )
-                        // Quality preset
                         .child(
                             div()
                                 .flex()
@@ -1352,13 +1714,14 @@ impl VeloxApp {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(c(theme::MUTED))
+                                        .text_color(c(p.muted))
                                         .child("QUALITY"),
                                 )
                                 .child(div().flex().gap(px(2.0)).children(
                                     QualityPreset::ALL.into_iter().map(|q| {
                                         let active = self.advanced.quality == q;
                                         compact_chip(
+                                            p,
                                             SharedString::from(format!("qual-{}", q.label())),
                                             q.label(),
                                             active,
@@ -1376,7 +1739,6 @@ impl VeloxApp {
                                     }),
                                 )),
                         )
-                        // Audio (Video only)
                         .when(is_video, |row| {
                             row.child(
                                 div()
@@ -1386,13 +1748,14 @@ impl VeloxApp {
                                     .child(
                                         div()
                                             .text_size(px(10.5))
-                                            .text_color(c(theme::MUTED))
+                                            .text_color(c(p.muted))
                                             .child("AUDIO"),
                                     )
                                     .child(div().flex().gap(px(2.0)).children(
                                         AudioMode::ALL.into_iter().map(|mode| {
                                             let active = self.advanced.audio == mode;
                                             compact_chip(
+                                                p,
                                                 SharedString::from(format!("aud-{}", mode.label())),
                                                 mode.label(),
                                                 active,
@@ -1411,7 +1774,6 @@ impl VeloxApp {
                                     )),
                             )
                         })
-                        // Output folder
                         .child(
                             div()
                                 .flex()
@@ -1420,7 +1782,7 @@ impl VeloxApp {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(c(theme::MUTED))
+                                        .text_color(c(p.muted))
                                         .child("OUTPUT DIR"),
                                 )
                                 .child(
@@ -1435,15 +1797,15 @@ impl VeloxApp {
                                                 .px(px(8.0))
                                                 .rounded(px(3.0))
                                                 .border_1()
-                                                .border_color(c(theme::HAIRLINE))
-                                                .bg(c(theme::PAPER_BG))
+                                                .border_color(c(p.hairline))
+                                                .bg(c(p.paper_bg))
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(10.0))
-                                                .text_color(c(theme::INK))
+                                                .text_color(c(p.ink))
                                                 .when(!is_running, |b| {
                                                     b.cursor_pointer()
-                                                        .hover(|s| s.border_color(c(theme::INK)))
+                                                        .hover(move |s| s.border_color(c(p.ink)))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.browse_output_dir(cx);
                                                         }))
@@ -1464,10 +1826,10 @@ impl VeloxApp {
                                                         .items_center()
                                                         .justify_center()
                                                         .text_size(px(12.0))
-                                                        .text_color(c(theme::MUTED))
-                                                        .hover(|s| {
-                                                            s.bg(c(theme::SURFACE_HOVER))
-                                                                .text_color(c(theme::INK))
+                                                        .text_color(c(p.muted))
+                                                        .hover(move |s| {
+                                                            s.bg(c(p.surface_hover))
+                                                                .text_color(c(p.ink))
                                                         })
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.advanced.output_dir = None;
@@ -1480,19 +1842,18 @@ impl VeloxApp {
                                         ),
                                 ),
                         )
-                        // Model Cache Info + Open Folder
                         .child(
                             div()
                                 .pt(px(4.0))
                                 .border_t_1()
-                                .border_color(c(theme::HAIRLINE))
+                                .border_color(c(p.hairline))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
                                         .text_size(px(10.0))
-                                        .text_color(c(theme::MUTED))
+                                        .text_color(c(p.muted))
                                         .child(format!(
                                             "CACHE · {cache_count} MODELS ({})",
                                             format_bytes(cache_bytes)
@@ -1505,12 +1866,12 @@ impl VeloxApp {
                                         .py(px(2.0))
                                         .rounded(px(3.0))
                                         .border_1()
-                                        .border_color(c(theme::HAIRLINE))
-                                        .bg(c(theme::PAPER_BG))
+                                        .border_color(c(p.hairline))
+                                        .bg(c(p.paper_bg))
                                         .cursor_pointer()
                                         .text_size(px(9.5))
-                                        .text_color(c(theme::INK))
-                                        .hover(|s| s.border_color(c(theme::INK)))
+                                        .text_color(c(p.ink))
+                                        .hover(move |s| s.border_color(c(p.ink)))
                                         .on_click(|_, _, cx| {
                                             let dir = models_dir();
                                             let _ = std::fs::create_dir_all(&dir);
@@ -1523,9 +1884,22 @@ impl VeloxApp {
             })
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let status_block = match &self.job_state {
             JobState::Idle => div().into_any_element(),
+            JobState::Notice(msg) => div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(4.0))
+                .bg(c(p.success_bg))
+                .border_1()
+                .border_color(c(p.success))
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .text_color(c(p.success))
+                .child(msg.clone())
+                .into_any_element(),
             JobState::Running {
                 status,
                 fraction,
@@ -1556,28 +1930,30 @@ impl VeloxApp {
                             .text_size(px(10.5))
                             .child(
                                 div()
-                                    .text_color(c(theme::MUTED))
+                                    .text_color(c(p.muted))
                                     .truncate()
                                     .child(status.clone()),
                             )
-                            .child(div().text_color(c(theme::INK)).child(telemetry)),
+                            .child(div().text_color(c(p.ink)).child(telemetry)),
                     )
                     .child(
                         div()
                             .w_full()
                             .h(px(3.0))
-                            .bg(c(theme::HAIRLINE))
+                            .bg(c(p.hairline))
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(fraction.clamp(0.02, 1.0)))
-                                    .bg(c(theme::INK)),
+                                    .bg(c(p.ink)),
                             ),
                     )
                     .into_any_element()
             }
             JobState::Done {
+                source_path,
                 output_path,
+                is_single_image,
                 elapsed_secs,
                 avg_fps,
                 completed_count,
@@ -1590,41 +1966,73 @@ impl VeloxApp {
                     format!("DONE · {:.0} MS", elapsed_secs * 1000.0)
                 };
                 let reveal_path = output_path.clone();
+                let can_compare = *is_single_image && source_path.is_some();
 
                 div()
                     .w_full()
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(4.0))
-                    .bg(c(theme::SUCCESS_BG))
+                    .bg(c(p.success_bg))
                     .border_1()
-                    .border_color(c(theme::SUCCESS))
+                    .border_color(c(p.success))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .font_family(FONT_MONO)
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(theme::SUCCESS))
+                            .text_color(c(p.success))
+                            .truncate()
                             .child(summary),
                     )
                     .child(
                         div()
-                            .id("reveal-output-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(3.0))
-                            .bg(c(theme::INK))
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(c(theme::PAPER_BG))
-                            .hover(|s| s.bg(c(theme::INK_HOVER)))
-                            .on_click(move |_, _, cx| {
-                                cx.reveal_path(&reveal_path);
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .when(can_compare, |d| {
+                                d.child(
+                                    div()
+                                        .id("compare-output-btn")
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(c(p.ink))
+                                        .bg(c(p.paper_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(c(p.ink))
+                                        .hover(move |s| s.bg(c(p.surface_bg)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compare_split = 0.5;
+                                            this.compare_open = true;
+                                            cx.notify();
+                                        }))
+                                        .child("COMPARE"),
+                                )
                             })
-                            .child("SHOW FILE"),
+                            .child(
+                                div()
+                                    .id("reveal-output-btn")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(3.0))
+                                    .bg(c(p.ink))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(c(p.paper_bg))
+                                    .hover(move |s| s.bg(c(p.ink_hover)))
+                                    .on_click(move |_, _, cx| {
+                                        cx.reveal_path(&reveal_path);
+                                    })
+                                    .child("SHOW FILE"),
+                            ),
                     )
                     .into_any_element()
             }
@@ -1633,12 +2041,12 @@ impl VeloxApp {
                 .px(px(12.0))
                 .py(px(8.0))
                 .rounded(px(4.0))
-                .bg(c(theme::DANGER_BG))
+                .bg(c(p.danger_bg))
                 .border_1()
-                .border_color(c(theme::DANGER))
+                .border_color(c(p.danger))
                 .font_family(FONT_MONO)
                 .text_size(px(11.0))
-                .text_color(c(theme::DANGER))
+                .text_color(c(p.danger))
                 .child(err.clone())
                 .into_any_element(),
         };
@@ -1650,15 +2058,15 @@ impl VeloxApp {
                 .h(px(50.0))
                 .flex_shrink_0()
                 .rounded(px(4.0))
-                .bg(c(theme::SURFACE_BG))
+                .bg(c(p.surface_bg))
                 .border_1()
-                .border_color(c(theme::INK))
+                .border_color(c(p.ink))
                 .px(px(20.0))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_between()
-                .hover(|s| s.bg(c(theme::DANGER_BG)).border_color(c(theme::DANGER)))
+                .hover(move |s| s.bg(c(p.danger_bg)).border_color(c(p.danger)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.cancel_upscale(cx);
                 }))
@@ -1666,14 +2074,14 @@ impl VeloxApp {
                     div()
                         .text_size(px(15.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(theme::INK))
+                        .text_color(c(p.ink))
                         .child("Cancel"),
                 )
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(18.0))
-                        .text_color(c(theme::MUTED))
+                        .text_color(c(p.muted))
                         .child("×"),
                 )
         } else if !self.queue.is_empty() {
@@ -1688,13 +2096,13 @@ impl VeloxApp {
                 .h(px(50.0))
                 .flex_shrink_0()
                 .rounded(px(4.0))
-                .bg(c(theme::INK))
+                .bg(c(p.ink))
                 .px(px(20.0))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_between()
-                .hover(|s| s.bg(c(theme::INK_HOVER)))
+                .hover(move |s| s.bg(c(p.ink_hover)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.start_upscale(cx);
                 }))
@@ -1702,7 +2110,7 @@ impl VeloxApp {
                     div()
                         .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(theme::PAPER_BG))
+                        .text_color(c(p.paper_bg))
                         .child(label),
                 )
                 .child(
@@ -1710,7 +2118,7 @@ impl VeloxApp {
                         .font_family(FONT_MONO)
                         .text_size(px(24.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(theme::PAPER_BG))
+                        .text_color(c(p.paper_bg))
                         .child("→"),
                 )
         } else {
@@ -1720,7 +2128,7 @@ impl VeloxApp {
                 .h(px(50.0))
                 .flex_shrink_0()
                 .rounded(px(4.0))
-                .bg(c(theme::DISABLED_BG))
+                .bg(c(p.disabled_bg))
                 .px(px(20.0))
                 .flex()
                 .items_center()
@@ -1729,14 +2137,14 @@ impl VeloxApp {
                     div()
                         .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(theme::MUTED))
+                        .text_color(c(p.muted))
                         .child("Enhance"),
                 )
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(22.0))
-                        .text_color(c(theme::MUTED))
+                        .text_color(c(p.muted))
                         .child("→"),
                 )
         };
@@ -1753,23 +2161,44 @@ impl VeloxApp {
 
 impl Render for VeloxApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let primary_snapshot = self.primary_media().cloned();
+        let compare_pair = if self.compare_open {
+            if let JobState::Done {
+                source_path: Some(ref src),
+                ref output_path,
+                is_single_image: true,
+                ..
+            } = self.job_state
+            {
+                Some((src.clone(), output_path.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         div()
+            .track_focus(&self.focus_handle)
             .size_full()
-            .bg(c(theme::PAPER_BG))
-            .text_color(c(theme::INK))
+            .bg(c(p.paper_bg))
+            .text_color(c(p.ink))
             .font_family(FONT_SANS)
             .border_1()
-            .border_color(c(theme::HAIRLINE))
+            .border_color(c(p.hairline))
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.load_paths(paths.paths(), cx);
             }))
-            .child(self.render_titlebar())
-            .child(
+            .child(self.render_titlebar(p, cx))
+            .child(if let Some((before, after)) = compare_pair {
+                self.render_compare_overlay(p, &before, &after, cx)
+                    .into_any_element()
+            } else {
                 div()
                     .flex_1()
                     .w_full()
@@ -1778,21 +2207,22 @@ impl Render for VeloxApp {
                     .pt(px(4.0))
                     .px(px(24.0))
                     .pb(px(20.0))
-                    .child(self.render_drop_zone(cx))
+                    .child(self.render_drop_zone(p, cx))
                     .when_some(primary_snapshot, |d, media| {
-                        d.child(self.render_controls(&media, cx))
+                        d.child(self.render_controls(p, &media, cx))
                     })
                     .child(div().flex_1().min_h(px(8.0)))
-                    .child(self.render_footer(cx)),
-            )
+                    .child(self.render_footer(p, cx))
+                    .into_any_element()
+            })
     }
 }
 
-fn intensity_dot(intensity: ResourceIntensity) -> impl IntoElement {
+fn intensity_dot(p: Palette, intensity: ResourceIntensity) -> impl IntoElement {
     let color = match intensity {
-        ResourceIntensity::Light => theme::DOT_LIGHT,
-        ResourceIntensity::Balanced => theme::DOT_BALANCED,
-        ResourceIntensity::Heavy => theme::DOT_HEAVY,
+        ResourceIntensity::Light => p.dot_light,
+        ResourceIntensity::Balanced => p.dot_balanced,
+        ResourceIntensity::Heavy => p.dot_heavy,
     };
     div()
         .w(px(7.0))
@@ -1802,16 +2232,16 @@ fn intensity_dot(intensity: ResourceIntensity) -> impl IntoElement {
         .bg(c(color))
 }
 
-fn legend_item(intensity: ResourceIntensity, label: &'static str) -> impl IntoElement {
+fn legend_item(p: Palette, intensity: ResourceIntensity, label: &'static str) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .gap(px(5.0))
-        .child(intensity_dot(intensity))
+        .child(intensity_dot(p, intensity))
         .child(label)
 }
 
-fn corner_tl() -> impl IntoElement {
+fn corner_tl(p: Palette) -> impl IntoElement {
     div()
         .absolute()
         .top(px(12.0))
@@ -1820,10 +2250,10 @@ fn corner_tl() -> impl IntoElement {
         .h(px(16.0))
         .border_t(px(1.5))
         .border_l(px(1.5))
-        .border_color(c(theme::INK))
+        .border_color(c(p.ink))
 }
 
-fn corner_tr() -> impl IntoElement {
+fn corner_tr(p: Palette) -> impl IntoElement {
     div()
         .absolute()
         .top(px(12.0))
@@ -1832,10 +2262,10 @@ fn corner_tr() -> impl IntoElement {
         .h(px(16.0))
         .border_t(px(1.5))
         .border_r(px(1.5))
-        .border_color(c(theme::INK))
+        .border_color(c(p.ink))
 }
 
-fn corner_bl() -> impl IntoElement {
+fn corner_bl(p: Palette) -> impl IntoElement {
     div()
         .absolute()
         .bottom(px(12.0))
@@ -1844,10 +2274,10 @@ fn corner_bl() -> impl IntoElement {
         .h(px(16.0))
         .border_b(px(1.5))
         .border_l(px(1.5))
-        .border_color(c(theme::INK))
+        .border_color(c(p.ink))
 }
 
-fn corner_br() -> impl IntoElement {
+fn corner_br(p: Palette) -> impl IntoElement {
     div()
         .absolute()
         .bottom(px(12.0))
@@ -1856,10 +2286,11 @@ fn corner_br() -> impl IntoElement {
         .h(px(16.0))
         .border_b(px(1.5))
         .border_r(px(1.5))
-        .border_color(c(theme::INK))
+        .border_color(c(p.ink))
 }
 
 fn spec_row(
+    p: Palette,
     label: &'static str,
     left: String,
     right: String,
@@ -1870,14 +2301,12 @@ fn spec_row(
         .w_full()
         .flex()
         .items_center()
-        .when(bottom_border, |d| {
-            d.border_b_1().border_color(c(theme::HAIRLINE))
-        })
+        .when(bottom_border, |d| d.border_b_1().border_color(c(p.hairline)))
         .child(
             div()
                 .w(px(84.0))
                 .flex_shrink_0()
-                .text_color(c(theme::MUTED))
+                .text_color(c(p.muted))
                 .child(label),
         )
         .child(
@@ -1885,7 +2314,7 @@ fn spec_row(
                 .flex_1()
                 .flex()
                 .justify_end()
-                .text_color(c(theme::MUTED))
+                .text_color(c(p.muted))
                 .child(left),
         )
         .child(
@@ -1894,7 +2323,7 @@ fn spec_row(
                 .flex_shrink_0()
                 .flex()
                 .justify_center()
-                .text_color(c(theme::MUTED))
+                .text_color(c(p.muted))
                 .child("→"),
         )
         .child(
@@ -1903,12 +2332,13 @@ fn spec_row(
                 .flex()
                 .justify_end()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(c(theme::INK))
+                .text_color(c(p.ink))
                 .child(right),
         )
 }
 
 fn segment_chip(
+    p: Palette,
     id: SharedString,
     label: impl Into<SharedString>,
     active: bool,
@@ -1923,25 +2353,18 @@ fn segment_chip(
         .items_center()
         .justify_center()
         .text_size(px(11.5))
-        .bg(if active {
-            c(theme::INK)
-        } else {
-            c(theme::PAPER_BG)
-        })
-        .text_color(if active {
-            c(theme::PAPER_BG)
-        } else {
-            c(theme::MUTED)
-        })
+        .bg(if active { c(p.ink) } else { c(p.paper_bg) })
+        .text_color(if active { c(p.paper_bg) } else { c(p.muted) })
         .when(!disabled, |d| {
             d.cursor_pointer().when(!active, |inactive| {
-                inactive.hover(|s| s.bg(c(theme::SURFACE_BG)).text_color(c(theme::INK)))
+                inactive.hover(move |s| s.bg(c(p.surface_bg)).text_color(c(p.ink)))
             })
         })
         .child(label.into())
 }
 
 fn compact_chip(
+    p: Palette,
     id: SharedString,
     label: impl Into<SharedString>,
     active: bool,
@@ -1956,19 +2379,11 @@ fn compact_chip(
         .items_center()
         .justify_center()
         .text_size(px(10.0))
-        .bg(if active {
-            c(theme::INK)
-        } else {
-            c(theme::PAPER_BG)
-        })
-        .text_color(if active {
-            c(theme::PAPER_BG)
-        } else {
-            c(theme::MUTED)
-        })
+        .bg(if active { c(p.ink) } else { c(p.paper_bg) })
+        .text_color(if active { c(p.paper_bg) } else { c(p.muted) })
         .when(!disabled, |d| {
             d.cursor_pointer().when(!active, |inactive| {
-                inactive.hover(|s| s.bg(c(theme::SURFACE_HOVER)).text_color(c(theme::INK)))
+                inactive.hover(move |s| s.bg(c(p.surface_hover)).text_color(c(p.ink)))
             })
         })
         .child(label.into())

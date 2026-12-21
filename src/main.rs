@@ -8,8 +8,8 @@ mod pipeline;
 mod ui;
 
 use crate::config::{
-    AdvancedOptions, ImageFormat, ModelPreset, ProgressEvent, TargetFps, TargetResolution,
-    UpscaleRequest, VideoCodec,
+    AdvancedOptions, ImageFormat, ModelPreset, ModelSelection, ProgressEvent, TargetFps,
+    TargetResolution, UpscaleRequest, VideoCodec,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::probe::{detect_system_caps, probe_media};
@@ -101,13 +101,16 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
         _ => TargetFps::Original,
     };
     let model = match arg_val(args, "--model").as_deref() {
-        Some("ultrasharp" | "sharp") => ModelPreset::UltraSharpV2,
-        Some("dat" | "nomos-dat") => ModelPreset::NomosDat,
-        Some("hat" | "hat-l" | "nomos-hat") => ModelPreset::NomosHatL,
-        Some("ultra") => ModelPreset::UltraX4,
-        Some("anime") => ModelPreset::AnimeX4,
-        Some("denoise" | "scunet") => ModelPreset::ScuNetDenoise,
-        _ => ModelPreset::FastV3,
+        Some("ultrasharp" | "sharp") => ModelSelection::Preset(ModelPreset::UltraSharpV2),
+        Some("dat" | "nomos-dat") => ModelSelection::Preset(ModelPreset::NomosDat),
+        Some("hat" | "hat-l" | "nomos-hat") => ModelSelection::Preset(ModelPreset::NomosHatL),
+        Some("ultra") => ModelSelection::Preset(ModelPreset::UltraX4),
+        Some("anime") => ModelSelection::Preset(ModelPreset::AnimeX4),
+        Some("denoise" | "scunet") => ModelSelection::Preset(ModelPreset::ScuNetDenoise),
+        Some(custom) if custom.ends_with(".onnx") => {
+            ModelSelection::Custom(std::path::PathBuf::from(custom))
+        }
+        _ => ModelSelection::Preset(ModelPreset::FastV3),
     };
 
     let request = UpscaleRequest {

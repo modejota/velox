@@ -18,7 +18,7 @@
 ### Key Features
 
 - **Minimal Native UI (`420 × 740` Frameless GPUI Window)**:
-  - Integrated custom titlebar (no default OS chrome), live image & video frame thumbnails, multi-file drag-and-drop & batch queue, native OS File Explorer picker, color-coded model resource intensity dots + `?` info tooltip, collapsible **Advanced Mode** (tile size, quality preset, audio copy/mute, custom output folder, model cache manager), and persistent user settings.
+  - Integrated custom titlebar with **Paper / Dark (Obsidian)** theme toggle, live image & video frame thumbnails, interactive **Before / After split-slider** image comparison, multi-file drag-and-drop & batch queue, native OS File Explorer picker, color-coded model resource intensity dots + `?` info tooltip, **custom `.onnx` model drop-in auto-discovery**, keyboard shortcuts (`Enter`, `Esc`, `←`/`→`, `T`), collapsible **Advanced Mode** (tile size, quality preset, audio copy/mute, custom output folder, model cache manager), and persistent user settings.
 - **Native In-Process GPU AI (`ort` + DirectML)**:
   - Runs ONNX models directly in-process over **DirectX 12 (DirectML)** on NVIDIA, AMD, and Intel GPUs — no Python environment or external CUDA SDK required.
   - Auto-detects model tensor precision (`FP16` / `FP32`), dynamic vs. static batching, and dynamically adapts tile sizes (`512px` for CNNs, `256px` for heavyweight Transformers).

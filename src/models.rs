@@ -1,4 +1,4 @@
-use crate::config::{ModelPreset, ProgressEvent};
+use crate::config::{ModelPreset, ModelSelection, ProgressEvent};
 use anyhow::{Context, Result};
 use crossbeam_channel::Sender;
 use std::fs::{self, File};
@@ -49,8 +49,79 @@ pub fn rife_model_path() -> PathBuf {
     models_dir().join(RIFE_MODEL_FILENAME)
 }
 
-pub fn is_model_cached(preset: ModelPreset) -> bool {
-    fs::metadata(model_path(preset)).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES)
+pub fn is_model_cached(selection: &ModelSelection) -> bool {
+    match selection {
+        ModelSelection::Preset(preset) => {
+            fs::metadata(model_path(*preset)).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES)
+        }
+        ModelSelection::Custom(path) => {
+            fs::metadata(path).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES)
+        }
+    }
+}
+
+/// Scans `%LOCALAPPDATA%\velox\models` for any user-supplied `.onnx` models not in the built-in list.
+pub fn discover_custom_models() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(models_dir()) else {
+        return Vec::new();
+    };
+    let mut custom = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref()
+            != Some("onnx")
+        {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_builtin = fname == RIFE_MODEL_FILENAME
+            || ModelPreset::ALL.iter().any(|p| p.filename() == fname);
+        if !is_builtin && fs::metadata(&path).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES) {
+            custom.push(path);
+        }
+    }
+    custom.sort();
+    custom
+}
+
+/// Copies a dropped `.onnx` file into `%LOCALAPPDATA%\velox\models` and returns its installed path.
+pub fn install_custom_model(source: &Path) -> Result<PathBuf> {
+    let fname = source
+        .file_name()
+        .context("Invalid ONNX file path")?;
+    let dir = models_dir();
+    fs::create_dir_all(&dir).context("Failed to create models directory")?;
+    let dest = dir.join(fname);
+    if source != dest {
+        fs::copy(source, &dest).with_context(|| {
+            format!(
+                "Failed to copy custom model {} into {}",
+                source.display(),
+                dest.display()
+            )
+        })?;
+    }
+    Ok(dest)
+}
+
+/// Ensures the requested model (built-in preset or local custom ONNX) exists and returns its path.
+pub fn resolve_model_path(
+    selection: &ModelSelection,
+    progress_tx: Option<&Sender<ProgressEvent>>,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    match selection {
+        ModelSelection::Preset(preset) => ensure_model(*preset, progress_tx, cancel),
+        ModelSelection::Custom(path) => {
+            if fs::metadata(path).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES) {
+                Ok(path.clone())
+            } else {
+                anyhow::bail!("Custom ONNX model not found: {}", path.display())
+            }
+        }
+    }
 }
 
 /// Returns `(cached_file_count, total_bytes)` for all `.onnx` models in the local cache directory.

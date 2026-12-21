@@ -69,7 +69,7 @@ pub fn upscale_image(
 ) -> Result<(PathBuf, f64, Option<f64>)> {
     let start = Instant::now();
 
-    engine.load_model(request.model, Some(progress_tx), cancel)?;
+    engine.load_model(&request.model, Some(progress_tx), cancel)?;
     if cancel.load(Ordering::Relaxed) {
         bail!("Cancelled");
     }

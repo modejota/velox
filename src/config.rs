@@ -430,25 +430,148 @@ pub struct AdvancedOptions {
     pub output_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    Paper,
+    Obsidian,
+}
+
+impl ThemeMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Paper => Self::Obsidian,
+            Self::Obsidian => Self::Paper,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paper => "PAPER",
+            Self::Obsidian => "DARK",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelSelection {
+    Preset(ModelPreset),
+    Custom(PathBuf),
+}
+
+impl Default for ModelSelection {
+    fn default() -> Self {
+        Self::Preset(ModelPreset::FastV3)
+    }
+}
+
+impl ModelSelection {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Preset(p) => p.label().to_ascii_uppercase(),
+            Self::Custom(path) => path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("CUSTOM")
+                .to_ascii_uppercase(),
+        }
+    }
+
+    pub fn tag(&self) -> String {
+        match self {
+            Self::Preset(p) => p.tag().to_string(),
+            Self::Custom(_) => format!("CUSTOM · {}×", self.native_scale()),
+        }
+    }
+
+    pub fn intensity(&self) -> ResourceIntensity {
+        match self {
+            Self::Preset(p) => p.intensity(),
+            Self::Custom(path) => {
+                let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if bytes < 15 * 1024 * 1024 {
+                    ResourceIntensity::Light
+                } else if bytes < 70 * 1024 * 1024 {
+                    ResourceIntensity::Balanced
+                } else {
+                    ResourceIntensity::Heavy
+                }
+            }
+        }
+    }
+
+    pub fn approx_size_mb(&self) -> f32 {
+        match self {
+            Self::Preset(p) => p.approx_size_mb(),
+            Self::Custom(path) => std::fs::metadata(path)
+                .map(|m| m.len() as f32 / (1024.0 * 1024.0))
+                .unwrap_or(0.0),
+        }
+    }
+
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Self::Preset(p) => p.summary(),
+            Self::Custom(_) => "User-supplied local ONNX model discovered in the Velox models folder.",
+        }
+    }
+
+    pub fn native_scale(&self) -> usize {
+        match self {
+            Self::Preset(p) => p.native_scale(),
+            Self::Custom(path) => infer_scale_from_filename(path),
+        }
+    }
+
+    pub fn is_heavy_transformer(&self) -> bool {
+        match self {
+            Self::Preset(p) => p.is_heavy_transformer(),
+            Self::Custom(_) => self.intensity() == ResourceIntensity::Heavy,
+        }
+    }
+}
+
+/// Infers super-resolution scale factor from an ONNX filename (e.g. `2x-SPAN.onnx` -> 2, `1x-DeJPEG.onnx` -> 1).
+pub fn infer_scale_from_filename(path: &Path) -> usize {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("1x") || name.contains("x1") || name.contains("denoise") || name.contains("scunet") {
+        1
+    } else if name.contains("2x") || name.contains("x2") {
+        2
+    } else if name.contains("8x") || name.contains("x8") {
+        8
+    } else {
+        4
+    }
+}
+
 /// Persisted user preferences stored in `%LOCALAPPDATA%\velox\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub theme: ThemeMode,
     pub resolution: TargetResolution,
     pub image_format: ImageFormat,
     pub video_codec: VideoCodec,
     pub target_fps: TargetFps,
-    pub model: ModelPreset,
+    #[serde(default)]
+    pub model: ModelSelection,
     pub advanced: AdvancedOptions,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme: ThemeMode::Paper,
             resolution: TargetResolution::Scale4x,
             image_format: ImageFormat::Png,
             video_codec: VideoCodec::H265,
             target_fps: TargetFps::Original,
-            model: ModelPreset::FastV3,
+            model: ModelSelection::default(),
             advanced: AdvancedOptions::default(),
         }
     }
@@ -506,7 +629,7 @@ pub struct UpscaleRequest {
     pub image_format: ImageFormat,
     pub video_codec: VideoCodec,
     pub target_fps: TargetFps,
-    pub model: ModelPreset,
+    pub model: ModelSelection,
     pub advanced: AdvancedOptions,
 }
 
@@ -628,6 +751,16 @@ mod tests {
     }
 
     #[test]
+    fn custom_onnx_scale_inference() {
+        assert_eq!(infer_scale_from_filename(Path::new("1x-DeJPEG.onnx")), 1);
+        assert_eq!(infer_scale_from_filename(Path::new("SCUNet-PSNR.onnx")), 1);
+        assert_eq!(infer_scale_from_filename(Path::new("2x-SPAN.onnx")), 2);
+        assert_eq!(infer_scale_from_filename(Path::new("4x-LSDIR.onnx")), 4);
+        assert_eq!(infer_scale_from_filename(Path::new("8x-Super.onnx")), 8);
+        assert_eq!(infer_scale_from_filename(Path::new("mystery.onnx")), 4);
+    }
+
+    #[test]
     fn media_kind_and_output_path() {
         assert_eq!(MediaKind::from_path(Path::new("photo.PNG")), Some(MediaKind::Image));
         assert_eq!(MediaKind::from_path(Path::new("clip.mkv")), Some(MediaKind::Video));
@@ -648,7 +781,7 @@ mod tests {
             image_format: ImageFormat::Png,
             video_codec: VideoCodec::H265,
             target_fps: TargetFps::Fps60,
-            model: ModelPreset::FastV3,
+            model: ModelSelection::Preset(ModelPreset::FastV3),
             advanced: AdvancedOptions {
                 output_dir: Some(PathBuf::from("C:/out")),
                 ..AdvancedOptions::default()

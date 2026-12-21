@@ -1,9 +1,9 @@
-use crate::config::{ModelPreset, ProgressEvent, TileSizeOption};
+use crate::config::{ModelSelection, ProgressEvent, TileSizeOption};
 use crate::engine::tensor::{
     TileBlit, TileExtract, blit_tile_crop_rgb24, chw_f16_to_rgb24, chw_f32_to_rgb24,
     extract_tile_rgb24, rgb24_to_chw_f16, rgb24_to_chw_f32,
 };
-use crate::models::ensure_model;
+use crate::models::resolve_model_path;
 use anyhow::{Context, Result, anyhow, ensure};
 use crossbeam_channel::Sender;
 use half::f16;
@@ -21,7 +21,7 @@ enum ModelDtype {
 }
 
 struct LoadedSession {
-    preset: ModelPreset,
+    selection: ModelSelection,
     session: Session,
     input_name: String,
     output_name: String,
@@ -64,26 +64,26 @@ impl UpscalerEngine {
         }
     }
 
-    /// Ensures the requested model is downloaded and compiled onto the GPU via DirectML.
+    /// Ensures the requested model is downloaded (or verified locally) and compiled onto the GPU via DirectML.
     pub fn load_model(
         &self,
-        preset: ModelPreset,
+        selection: &ModelSelection,
         progress_tx: Option<&Sender<ProgressEvent>>,
         cancel: &AtomicBool,
     ) -> Result<()> {
         if lock_mutex(&self.loaded, "loaded")?
             .as_ref()
-            .is_some_and(|s| s.preset == preset)
+            .is_some_and(|s| &s.selection == selection)
         {
             return Ok(());
         }
 
-        let path = ensure_model(preset, progress_tx, cancel)?;
+        let path = resolve_model_path(selection, progress_tx, cancel)?;
 
         if let Some(tx) = progress_tx {
             let _ = tx.send(ProgressEvent::Status(format!(
                 "Initializing {} on GPU (DirectML)...",
-                preset.label()
+                selection.display_label()
             )));
         }
 
@@ -130,12 +130,12 @@ impl UpscalerEngine {
 
         let mut guard = lock_mutex(&self.loaded, "loaded")?;
         *guard = Some(LoadedSession {
-            preset,
+            selection: selection.clone(),
             session,
             input_name,
             output_name,
             dtype,
-            scale: preset.native_scale(),
+            scale: selection.native_scale(),
             supports_dynamic_batch,
         });
 
@@ -202,7 +202,7 @@ impl UpscalerEngine {
             out.resize(out_frame_bytes, 0);
         }
 
-        let max_tile = tile_opt.max_tile_px(loaded.preset.is_heavy_transformer());
+        let max_tile = tile_opt.max_tile_px(loaded.selection.is_heavy_transformer());
         let max_direct_pixels = if max_tile <= 256 {
             256 * 256
         } else {
