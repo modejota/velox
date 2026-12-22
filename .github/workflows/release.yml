@@ -39,15 +39,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-ort-directml-
 
-      - name: Run Clippy & Unit Tests
+      - name: Build, lint & test (release)
         shell: pwsh
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-      - name: Build optimized release binary
-        shell: pwsh
-        run: cargo build --release
+          cargo build --release
+          cargo test --release
+          cargo clippy --release --all-targets -- -D warnings
 
       - name: Package portable release archive
         shell: pwsh
@@ -110,13 +107,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-ort-cuda-
 
-      - name: Run Clippy & Unit Tests
+      - name: Build, lint & test (release)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-      - name: Build optimized release binary
-        run: cargo build --release
+          cargo build --release
+          cargo test --release
+          cargo clippy --release --all-targets -- -D warnings
 
       - name: Package portable release archive
         run: |
