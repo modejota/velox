@@ -6,122 +6,89 @@
 
 <p align="center">
   <strong>Native Rust + GPUI AI Image & Video Enhancer, Upscaler, and Frame Interpolator</strong><br/>
-  Zero Python · Zero Temp Disk Frames · DirectML GPU Inference · Hardware NVENC/AMF/QSV · <code>#![forbid(unsafe_code)]</code>
+  DirectML / CUDA GPU Inference · Hardware NVENC / AMF / QSV / VAAPI · RIFE Frame Interpolation
 </p>
+
+<!-- Add a screenshot of the app at assets/showcase.png to display it here -->
+<!-- <p align="center"><img src="assets/showcase.png" width="420" alt="Velox Showcase" /></p> -->
 
 ---
 
 ## Overview
 
-**Velox** is a lightweight, high-throughput desktop application built in **Rust** with Zed's GPU-accelerated **[GPUI](https://gpui.rs/)** framework. It brings local, open-weight neural super-resolution, blind denoising/restoration, and **RIFE v4.25** video frame interpolation (e.g., `24 FPS → 60 FPS`) into a minimal, tactile **Paper × Dial** interface — engineered to run dramatically faster than Python/Node-based wrappers.
+**Velox** is a native desktop application built in **Rust** with **[GPUI](https://gpui.rs/)** for local AI image and video upscaling, denoising/restoration, and **RIFE v4.25** video frame interpolation (`24 FPS → 60 FPS`, `2×`).
 
-### Key Features
+### Highlights
 
-- **Minimal Native UI (`420 × 740` Frameless GPUI Window)**:
-  - Integrated custom titlebar with **Paper / Dark (Obsidian)** theme toggle, live image & video frame thumbnails, interactive **Before / After split-slider** image comparison, multi-file drag-and-drop & batch queue, native OS File Explorer picker, color-coded model resource intensity dots + `?` info tooltip, **custom `.onnx` model drop-in auto-discovery**, keyboard shortcuts (`Enter`, `Esc`, `←`/`→`, `T`), collapsible **Advanced Mode** (tile size, quality preset, audio copy/mute, custom output folder, model cache manager), and persistent user settings.
-- **Native In-Process GPU AI (`ort` + DirectML)**:
-  - Runs ONNX models directly in-process over **DirectX 12 (DirectML)** on NVIDIA, AMD, and Intel GPUs — no Python environment or external CUDA SDK required.
-  - Auto-detects model tensor precision (`FP16` / `FP32`), dynamic vs. static batching, and dynamically adapts tile sizes (`512px` for CNNs, `256px` for heavyweight Transformers).
-- **Zero-Disk 3-Stage Streaming Video Pipeline**:
-  - **Stage 1 (HW Decode)**: Spawns `ffmpeg -hwaccel auto` streaming raw `rgb24` frames directly into pre-allocated recycled `crossbeam-channel` buffer pools (**zero temporary PNGs on disk**).
-  - **Stage 2 (GPU VFI + Super-Resolution + SIMD Resize)**: Optional **RIFE v4.25** arbitrary-FPS frame interpolation (with strided scene-cut detection), parallel `rayon` L1-LUT `RGB24 ↔ NCHW` tensor packing, GPU inference, and AVX2/SSE SIMD `fast_image_resize` Lanczos3 supersampling.
-  - **Stage 3 (HW Encode + Lossless Audio Copy)**: Auto-selects `h264_nvenc` / `hevc_nvenc` / `av1_nvenc` (with AMF, QSV, and CPU fallbacks) and copies original audio tracks losslessly (`-c:a copy`) in a single pass.
-- **100% Safe Rust**: Enforced crate-wide with `#![forbid(unsafe_code)]`, `mimalloc` global allocator, and `lto = "fat"` release tuning.
+- **Local GPU AI Inference**: Runs open-weight ONNX super-resolution, restoration, and frame interpolation models directly in-process via **CUDA** / **DirectML** on Windows and **CUDA** (with CPU fallback) on Linux.
+- **Zero-Disk Video Pipeline**: Streams frames directly from FFmpeg hardware decode through GPU inference into hardware-encoded output (`NVENC`, `AMF`, `QSV`, `VAAPI`, or CPU fallback) with lossless audio copy.
+- **Interactive Desktop UI**: Light/Dark theme, live image & video thumbnails, interactive Before/After split-slider comparison, drag-and-drop batch queue, custom `.onnx` model auto-discovery, and persistent settings.
+- **Scriptable CLI**: Run headless image or video jobs from the terminal.
 
 ---
 
-## Open-Weight Local Models
+## Included Models
 
-Models are downloaded automatically on first use to `%LOCALAPPDATA%\velox\models` with atomic `.part` guards and live progress reporting:
+Models download automatically on first use to `%LOCALAPPDATA%\velox\models` (Windows) or `~/.local/share/velox/models` (Linux). You can also drop custom `.onnx` models directly into the window.
 
-| Model | Role | Native Scale | Precision / Size | Source |
-| --- | --- | --- | --- | --- |
-| **Turbo v3** | RealESR-General-x4v3 (`SRVGGNetCompact`) — fastest real-time upscale | 4× | FP16 (~2.3 MB) | `FuryTMP/RealESR_Gx4_fp16` |
-| **UltraSharp v2** | General-purpose sharp upscale + mild artifact cleanup | 4× | FP32 (~51.8 MB) | `huggingworld/onnx-image-models` |
-| **Nomos DAT** | Dual Aggregation Transformer — strong compression & noise restoration | 4× | FP32 (~89.9 MB) | `huggingworld/onnx-image-models` |
-| **Nomos HAT-L** | Hybrid Attention Transformer Large — flagship heavyweight restoration | 4× | FP32 (~162 MB) | `huggingworld/onnx-image-models` |
-| **RealESRGAN x4+** | Classic RRDBNet photographic upscale | 4× | FP16 (~33 MB) | `FuryTMP/RealESRGANx4_fp16` |
-| **Anime x4** | Crisp line-art & animation super-resolution | 4× | FP16 (~33 MB) | `FuryTMP/RealESR_Animex4_fp16` |
-| **SCUNet Denoise** | Swin-Conv-UNet dedicated blind denoiser & artifact remover | 1× | FP32 (~91.3 MB) | `deepghs/image_restoration` |
-| **RIFE v4.25 (`vs-mlrt` v2)** | Optical-flow video frame interpolation (`24→60 FPS`, `2× FPS`) | 1× | FP32 (~22.7 MB) | `notaneimu/onnx-image-models` |
-
----
-
-## Architecture
-
-```text
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                        GPUI Native Window (Paper × Dial)                     │
-│  Custom Titlebar · Live Thumbnails · Scale Dial · Model/Codec/FPS Controls   │
-└───────────────────────────────────────┬──────────────────────────────────────┘
-                                        │ crossbeam-channel (ProgressEvent)
-┌───────────────────────────────────────▼──────────────────────────────────────┐
-│                       Zero-Disk Streaming Video Pipeline                     │
-│                                                                              │
-│  [FFmpeg HW Decode] ──▶ Pooled Ring Buffer ──▶ [RIFE v4.25 GPU VFI (opt.)]   │
-│                                                       │                      │
-│                                                       ▼                      │
-│  [FFmpeg NVENC/AMF/QSV] ◀── Pooled Ring Buffer ◀── [ONNX DirectML SR + SIMD] │
-│   (+ Lossless Audio Copy)                                                    │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Benchmarks (NVIDIA RTX 5080 16 GB · DirectML + NVENC)
-
-Measured with the release build (`Turbo v3`, `480×270 → 1920×1080`):
-
-| Workload | Output | Total Wall Time (incl. cold GPU init) | Steady-State Throughput |
+| Model | Role | Scale | Size |
 | --- | --- | --- | --- |
-| Image 4× | `1920×1080` PNG | **422 ms** (~160 ms inference, ~2 ms PNG) | — |
-| Video 60 frames + AAC | `1920×1080` H.265 (`hevc_nvenc`) | **1.36 s** (44.0 fps avg) | **~76 fps** |
-| Video 60 frames + AAC | `1920×1080` AV1 (`av1_nvenc`) | **1.34 s** (45.0 fps avg) | **~80 fps** |
+| **Turbo v3** | Fast general-purpose real-time upscaling (`RealESR-General-x4v3`) | 4× | ~2.3 MB |
+| **UltraSharp v2** | Sharp general-purpose upscaling & mild cleanup | 4× | ~52 MB |
+| **Nomos DAT** | Strong compression & noise restoration | 4× | ~90 MB |
+| **Nomos HAT-L** | Heavyweight flagship restoration | 4× | ~162 MB |
+| **RealESRGAN x4+** | Classic photographic super-resolution | 4× | ~33 MB |
+| **Anime x4** | Crisp line-art & animation upscaling | 4× | ~33 MB |
+| **SCUNet Denoise** | Dedicated blind denoiser & artifact remover | 1× | ~91 MB |
+| **RIFE v4.25** | Optical-flow video frame interpolation | 1× | ~23 MB |
 
 ---
 
 ## Requirements
 
-- **OS**: Windows 10 / 11 with a DirectX 12 GPU
-- **Rust**: 1.88+ (Edition 2024)
-- **FFmpeg**: `ffmpeg` and `ffprobe` available on `PATH` (for video processing & thumbnails)
+- **Windows 10 / 11**: DirectX 12 GPU (optional CUDA 13 + cuDNN 9 for accelerated CUDA inference)
+- **Linux (Ubuntu 24.04+)**: Vulkan/X11 or Wayland (optional CUDA 13 + cuDNN 9; VAAPI supported for AMD/Intel video encoding)
+- **FFmpeg**: `ffmpeg` and `ffprobe` on `PATH` (for video processing & thumbnails)
+- **Building from source**: Rust 1.100+ (Edition 2024) and [Task](https://taskfile.dev/)
+
+On Ubuntu 24.04+, install the build libraries first:
+
+```bash
+sudo apt-get install -y \
+  ffmpeg libasound2-dev libfontconfig1-dev libssl-dev libvulkan-dev \
+  libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \
+  libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+```
 
 ---
 
-## Build & Usage
+## Quick Start
 
-Velox includes **Cargo aliases** (`.cargo/config.toml`), a zero-dependency **PowerShell runner** (`velox.ps1`), and a **`justfile`**:
-
-```powershell
-# Using Cargo aliases (built-in, zero extra tools)
-cargo dev       # Run debug build
-cargo prod      # Run optimized release build
-cargo lint      # Strict Clippy check (-D warnings)
-cargo pkg       # Build release executable
-
-# Or using the PowerShell runner
-.\velox.ps1 check   # Clippy + unit tests
-.\velox.ps1 dist    # Build & package portable dist\velox-windows-x64.zip
+```bash
+task dev      # Run debug build
+task prod     # Run optimized release build
+task check    # Run Clippy (-D warnings) + unit tests
+task dist     # Build & package portable release archive in dist/
 ```
 
-### Publishing a GitHub Release
+### Headless CLI
 
-Push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or trigger `.github/workflows/release.yml` manually in GitHub Actions to automatically lint, test, build, and attach `velox-windows-x64.zip` to a GitHub Release.
-
-### Headless CLI Mode
-
-Velox also supports a scriptable CLI for batch jobs and benchmarking:
-
-```powershell
+```bash
 # Upscale an image 4x with UltraSharp v2
-.\target\release\velox.exe --upscale photo.jpg --res 4x --fmt png --model ultrasharp
+velox --upscale photo.jpg --res 4x --fmt png --model ultrasharp
 
 # Denoise a noisy image at 1x with SCUNet
-.\target\release\velox.exe --upscale noisy.png --res 1x --fmt png --model denoise
+velox --upscale noisy.png --res 1x --fmt png --model denoise
 
-# Upscale a 24fps video to 1080p 60fps AV1 (RIFE v4.25 + Turbo v3 + AV1 NVENC)
-.\target\release\velox.exe --upscale clip.mp4 --res 1080p --codec av1 --fps 60 --model fast
+# Upscale a 24fps video to 1080p 60fps AV1
+velox --upscale clip.mp4 --res 1080p --codec av1 --fps 60 --model fast
 ```
+
+---
+
+## Documentation
+
+For internal architecture, module layout, GPU execution provider & VRAM-tier tuning, video pipeline internals, and guides for extending Velox, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
