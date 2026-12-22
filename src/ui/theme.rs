@@ -1,7 +1,9 @@
 use crate::config::ThemeMode;
 use gpui::{Rgba, rgb};
 
-/// Full color palette supporting both "Paper" (warm light) and "Obsidian" (crisp dark) modes.
+pub const FONT_SANS: &str = "Space Grotesk";
+pub const FONT_MONO: &str = "JetBrains Mono";
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub paper_bg: u32,
