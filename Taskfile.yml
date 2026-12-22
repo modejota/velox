@@ -1,0 +1,73 @@
+version: '3'
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  dev:
+    desc: Run desktop app (debug)
+    cmds:
+      - cargo run
+
+  prod:
+    desc: Run desktop app (release)
+    cmds:
+      - cargo run --release
+
+  build:
+    desc: Build release executable
+    cmds:
+      - cargo build --release
+
+  lint:
+    desc: Run cargo clippy (-D warnings)
+    cmds:
+      - cargo clippy --all-targets -- -D warnings
+
+  test:
+    desc: Run unit tests
+    cmds:
+      - cargo test
+
+  check:
+    desc: Run clippy + tests
+    cmds:
+      - task: lint
+      - task: test
+
+  dist:
+    desc: Build & package portable release archive in dist/
+    deps: [build]
+    cmds:
+      - task: dist-{{OS}}
+
+  dist-windows:
+    internal: true
+    platforms: [windows]
+    cmds:
+      - |
+        pwsh -NoProfile -Command '
+          $ErrorActionPreference = "Stop"
+          $stage = "dist/velox-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/velox.exe" "$stage/" -Force
+          if (Test-Path "target/release/DirectML.dll") {
+            Copy-Item "target/release/DirectML.dll" "$stage/" -Force
+          }
+          Copy-Item "README.md", "LICENSE" "$stage/" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/velox-windows-x64.zip" -Force
+        '
+
+  dist-linux:
+    internal: true
+    platforms: [linux]
+    cmds:
+      - |
+        set -e
+        stage="dist/velox-linux-x64"
+        mkdir -p "$stage"
+        cp target/release/velox README.md LICENSE "$stage/"
+        cp target/release/libonnxruntime*.so* "$stage/" 2>/dev/null || true
+        tar -czf dist/velox-linux-x64.tar.gz -C "$stage" .
