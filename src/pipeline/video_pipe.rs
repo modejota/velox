@@ -1,16 +1,16 @@
 use crate::config::{
     AudioMode, ModelPreset, ModelSelection, ProgressEvent, QualityPreset, SystemCaps,
-    TargetResolution, TileSizeOption, UpscaleRequest,
+    TargetResolution, TileSizeOption, UpscaleRequest, VramTier,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::image_pipe::resize_rgb24_simd_into;
 use crate::pipeline::probe::silent_command;
 use anyhow::{Context, Result};
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use fast_image_resize::Resizer;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -45,14 +45,14 @@ pub fn upscale_video(
         && target_fps.is_some();
 
     if target_fps.is_some() {
-        rife.load(Some(progress_tx), cancel)?;
+        rife.load(caps.nvidia_compute_cap, Some(progress_tx), cancel)?;
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Cancelled");
         }
     }
 
     if !skip_upscaler {
-        engine.load_model(&request.model, Some(progress_tx), cancel)?;
+        engine.load_model(&request.model, caps.nvidia_compute_cap, Some(progress_tx), cancel)?;
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("Cancelled");
         }
@@ -80,12 +80,11 @@ pub fn upscale_video(
     let batch_size = if target_fps.is_some() || skip_upscaler {
         1
     } else {
-        engine.recommended_video_batch(src_w as usize, src_h as usize)
+        engine.recommended_video_batch(src_w as usize, src_h as usize, caps.vram_tier)
     };
     let in_frame_bytes = (src_w as usize) * (src_h as usize) * 3;
     let out_frame_bytes = (target_w as usize) * (target_h as usize) * 3;
 
-    // Pre-allocated buffer pools (zero per-frame heap allocations during steady state)
     let pool_depth = (batch_size * 3).clamp(4, 12);
     let (in_pool_tx, in_pool_rx) = bounded::<Vec<u8>>(pool_depth);
     for _ in 0..pool_depth {
@@ -100,85 +99,16 @@ pub fn upscale_video(
     let (decode_tx, decode_rx) = bounded::<Vec<u8>>(pool_depth);
     let (encode_tx, encode_rx) = bounded::<Vec<u8>>(pool_depth);
 
-    // 1. Spawn Hardware-Accelerated Decoder FFmpeg
-    let mut dec_child = silent_command("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-hwaccel",
-            "auto",
-            "-i",
-        ])
-        .arg(&request.media.path)
-        .args([
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-fps_mode",
-            "passthrough",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn FFmpeg decoder")?;
+    let (mut dec_child, dec_stdout) = spawn_decoder(&request.media.path)?;
+    let (mut enc_child, enc_stdin) = spawn_encoder(
+        request,
+        caps,
+        encoder,
+        (target_w, target_h),
+        out_fps,
+        &output_path,
+    )?;
 
-    let dec_stdout = dec_child
-        .stdout
-        .take()
-        .context("Failed to capture FFmpeg decoder stdout")?;
-
-    // 2. Spawn Hardware-Accelerated Encoder FFmpeg (single-pass with optional lossless audio copy)
-    let mut enc_cmd = silent_command("ffmpeg");
-    enc_cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        &format!("{target_w}x{target_h}"),
-        "-r",
-        &format!("{out_fps:.6}"),
-        "-i",
-        "pipe:0",
-    ]);
-
-    match request.advanced.audio {
-        AudioMode::Copy => {
-            enc_cmd
-                .arg("-i")
-                .arg(&request.media.path)
-                .args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
-        }
-        AudioMode::Mute => {
-            enc_cmd.args(["-an"]);
-        }
-    }
-
-    enc_cmd.args(["-c:v", encoder]);
-    append_encoder_tuning(&mut enc_cmd, encoder, request.advanced.quality);
-
-    enc_cmd
-        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
-        .arg(&output_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut enc_child = enc_cmd.spawn().context("Failed to spawn FFmpeg encoder")?;
-    let enc_stdin = enc_child
-        .stdin
-        .take()
-        .context("Failed to capture FFmpeg encoder stdin")?;
-
-    // Thread 1: Decoder reader
     let cancel_dec = Arc::clone(cancel);
     let dec_handle = thread::spawn(move || -> Result<u64> {
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, dec_stdout);
@@ -202,7 +132,6 @@ pub fn upscale_video(
         Ok(read_frames)
     });
 
-    // Thread 3: Encoder writer
     let cancel_enc = Arc::clone(cancel);
     let enc_handle = thread::spawn(move || -> Result<u64> {
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, enc_stdin);
@@ -225,16 +154,26 @@ pub fn upscale_video(
         Ok(written)
     });
 
-    // Thread 2 (current worker thread): GPU RIFE VFI + AI Upscale + SIMD Resize
     let mut processed_frames: u64 = 0;
     let mut resizer = Resizer::new();
-    let mut last_ui_emit = Instant::now();
+    let mut progress = ProgressTracker::new(progress_tx, start, est_out_frames);
     let mut inference_error: Option<anyhow::Error> = None;
 
     if let Some(dst_fps) = target_fps {
-        // Streaming arbitrary-FPS interpolation path (e.g. 24fps -> 60fps or 2x)
         let mut interp_buf = vec![0u8; in_frame_bytes];
         let mut ai_out = Vec::new();
+        let mut emitter = FrameEmitter {
+            engine,
+            resizer: &mut resizer,
+            src_dims: (src_w, src_h),
+            target_dims: (target_w, target_h),
+            skip_upscaler,
+            tile_opt: request.advanced.tile_size,
+            vram_tier: caps.vram_tier,
+            ai_out: &mut ai_out,
+            out_pool_rx: &out_pool_rx,
+            encode_tx: &encode_tx,
+        };
         let fps_ratio = src_fps / dst_fps;
         let mut out_idx: u64 = 0;
 
@@ -266,33 +205,14 @@ pub fn upscale_video(
                                 break 'vfi;
                             }
 
-                            if let Err(e) = emit_processed_frame(
-                                engine,
-                                &mut resizer,
-                                &interp_buf,
-                                src_w,
-                                src_h,
-                                target_w,
-                                target_h,
-                                skip_upscaler,
-                                request.advanced.tile_size,
-                                &mut ai_out,
-                                &out_pool_rx,
-                                &encode_tx,
-                            ) {
+                            if let Err(e) = emitter.emit(&interp_buf) {
                                 inference_error = Some(e);
                                 break 'vfi;
                             }
 
                             out_idx += 1;
                             processed_frames += 1;
-                            maybe_emit_progress(
-                                progress_tx,
-                                &start,
-                                &mut last_ui_emit,
-                                processed_frames,
-                                est_out_frames,
-                            );
+                            progress.maybe_emit(processed_frames);
                         }
 
                         let _ = in_pool_tx.send(prev_frame);
@@ -300,21 +220,7 @@ pub fn upscale_video(
                         prev_idx = curr_idx;
                     }
                     Err(_) => {
-                        // Emit final source frame at EOF
-                        if let Err(e) = emit_processed_frame(
-                            engine,
-                            &mut resizer,
-                            &prev_frame,
-                            src_w,
-                            src_h,
-                            target_w,
-                            target_h,
-                            skip_upscaler,
-                            request.advanced.tile_size,
-                            &mut ai_out,
-                            &out_pool_rx,
-                            &encode_tx,
-                        ) {
+                        if let Err(e) = emitter.emit(&prev_frame) {
                             inference_error = Some(e);
                         } else {
                             processed_frames += 1;
@@ -326,7 +232,6 @@ pub fn upscale_video(
             }
         }
     } else {
-        // Direct non-interpolated batched GPU upscaling path
         let mut batch_in: Vec<Vec<u8>> = Vec::with_capacity(batch_size);
         let mut ai_outs: Vec<Vec<u8>> = (0..batch_size).map(|_| Vec::new()).collect();
 
@@ -350,6 +255,7 @@ pub fn upscale_video(
                 src_w as usize,
                 src_h as usize,
                 request.advanced.tile_size,
+                caps.vram_tier,
                 &mut ai_outs[..n],
             );
 
@@ -396,17 +302,10 @@ pub fn upscale_video(
                 processed_frames += 1;
             }
 
-            maybe_emit_progress(
-                progress_tx,
-                &start,
-                &mut last_ui_emit,
-                processed_frames,
-                est_out_frames,
-            );
+            progress.maybe_emit(processed_frames);
         }
     }
 
-    // Signal EOF to encoder and cleanly join threads & child processes
     drop(encode_tx);
     drop(decode_rx);
 
@@ -453,90 +352,206 @@ pub fn upscale_video(
     Ok((output_path, elapsed, avg_fps))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_processed_frame(
-    engine: &UpscalerEngine,
-    resizer: &mut Resizer,
-    frame_rgb: &[u8],
-    src_w: u32,
-    src_h: u32,
-    target_w: u32,
-    target_h: u32,
-    skip_upscaler: bool,
-    tile_opt: TileSizeOption,
-    ai_out: &mut Vec<u8>,
-    out_pool_rx: &crossbeam_channel::Receiver<Vec<u8>>,
-    encode_tx: &Sender<Vec<u8>>,
-) -> Result<()> {
-    let Ok(mut out_buf) = out_pool_rx.recv() else {
-        return Ok(());
-    };
+fn spawn_decoder(input_path: &Path) -> Result<(Child, ChildStdout)> {
+    let mut dec_child = silent_command("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-hwaccel",
+            "auto",
+            "-i",
+        ])
+        .arg(input_path)
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-fps_mode",
+            "passthrough",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn FFmpeg decoder")?;
 
-    if skip_upscaler {
-        if src_w != target_w || src_h != target_h {
-            resize_rgb24_simd_into(
-                resizer,
-                frame_rgb,
-                (src_w, src_h),
-                &mut out_buf,
-                (target_w, target_h),
-            )?;
-        } else {
-            out_buf.resize(frame_rgb.len(), 0);
-            out_buf.copy_from_slice(frame_rgb);
+    let dec_stdout = dec_child
+        .stdout
+        .take()
+        .context("Failed to capture FFmpeg decoder stdout")?;
+
+    Ok((dec_child, dec_stdout))
+}
+
+fn spawn_encoder(
+    request: &UpscaleRequest,
+    caps: &SystemCaps,
+    encoder: &str,
+    target_dims: (u32, u32),
+    out_fps: f64,
+    output_path: &Path,
+) -> Result<(Child, ChildStdin)> {
+    let (target_w, target_h) = target_dims;
+    let mut enc_cmd = silent_command("ffmpeg");
+    let is_vaapi = encoder.ends_with("_vaapi");
+    enc_cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if is_vaapi && let Some(ref dev) = caps.vaapi_device {
+        enc_cmd.args(["-vaapi_device", dev]);
+    }
+    enc_cmd.args([
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{target_w}x{target_h}"),
+        "-r",
+        &format!("{out_fps:.6}"),
+        "-i",
+        "pipe:0",
+    ]);
+
+    match request.advanced.audio {
+        AudioMode::Copy => {
+            enc_cmd
+                .arg("-i")
+                .arg(&request.media.path)
+                .args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
         }
-    } else {
-        let (ai_w, ai_h) = engine.upscale_batch_rgb(
-            &[frame_rgb],
-            src_w as usize,
-            src_h as usize,
-            tile_opt,
-            std::slice::from_mut(ai_out),
-        )?;
-        if ai_w as u32 != target_w || ai_h as u32 != target_h {
-            resize_rgb24_simd_into(
-                resizer,
-                ai_out,
-                (ai_w as u32, ai_h as u32),
-                &mut out_buf,
-                (target_w, target_h),
-            )?;
-        } else {
-            std::mem::swap(&mut out_buf, ai_out);
+        AudioMode::Mute => {
+            enc_cmd.args(["-an"]);
         }
     }
 
-    let _ = encode_tx.send(out_buf);
-    Ok(())
+    enc_cmd.args(["-c:v", encoder]);
+    append_encoder_tuning(&mut enc_cmd, encoder, request.advanced.quality, caps);
+
+    if is_vaapi {
+        enc_cmd.args(["-vf", "format=nv12,hwupload"]);
+    } else {
+        enc_cmd.args(["-pix_fmt", "yuv420p"]);
+    }
+
+    enc_cmd
+        .args(["-movflags", "+faststart"])
+        .arg(output_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut enc_child = enc_cmd.spawn().context("Failed to spawn FFmpeg encoder")?;
+    let enc_stdin = enc_child
+        .stdin
+        .take()
+        .context("Failed to capture FFmpeg encoder stdin")?;
+
+    Ok((enc_child, enc_stdin))
 }
 
-fn maybe_emit_progress(
-    progress_tx: &Sender<ProgressEvent>,
-    start: &Instant,
-    last_ui_emit: &mut Instant,
-    processed_frames: u64,
+struct FrameEmitter<'a> {
+    engine: &'a UpscalerEngine,
+    resizer: &'a mut Resizer,
+    src_dims: (u32, u32),
+    target_dims: (u32, u32),
+    skip_upscaler: bool,
+    tile_opt: TileSizeOption,
+    vram_tier: VramTier,
+    ai_out: &'a mut Vec<u8>,
+    out_pool_rx: &'a Receiver<Vec<u8>>,
+    encode_tx: &'a Sender<Vec<u8>>,
+}
+
+impl FrameEmitter<'_> {
+    fn emit(&mut self, frame_rgb: &[u8]) -> Result<()> {
+        let Ok(mut out_buf) = self.out_pool_rx.recv() else {
+            return Ok(());
+        };
+
+        if self.skip_upscaler {
+            if self.src_dims != self.target_dims {
+                resize_rgb24_simd_into(
+                    self.resizer,
+                    frame_rgb,
+                    self.src_dims,
+                    &mut out_buf,
+                    self.target_dims,
+                )?;
+            } else {
+                out_buf.resize(frame_rgb.len(), 0);
+                out_buf.copy_from_slice(frame_rgb);
+            }
+        } else {
+            let (ai_w, ai_h) = self.engine.upscale_batch_rgb(
+                &[frame_rgb],
+                self.src_dims.0 as usize,
+                self.src_dims.1 as usize,
+                self.tile_opt,
+                self.vram_tier,
+                std::slice::from_mut(self.ai_out),
+            )?;
+            let ai_dims = (ai_w as u32, ai_h as u32);
+            if ai_dims != self.target_dims {
+                resize_rgb24_simd_into(
+                    self.resizer,
+                    self.ai_out,
+                    ai_dims,
+                    &mut out_buf,
+                    self.target_dims,
+                )?;
+            } else {
+                std::mem::swap(&mut out_buf, self.ai_out);
+            }
+        }
+
+        let _ = self.encode_tx.send(out_buf);
+        Ok(())
+    }
+}
+
+struct ProgressTracker<'a> {
+    progress_tx: &'a Sender<ProgressEvent>,
+    start: Instant,
+    last_ui_emit: Instant,
     total_frames: u64,
-) {
-    if last_ui_emit.elapsed().as_millis() >= 80 || (total_frames > 0 && processed_frames >= total_frames) {
-        let elapsed = start.elapsed().as_secs_f64();
-        let current_fps = if elapsed > 0.001 {
-            processed_frames as f64 / elapsed
-        } else {
-            0.0
-        };
-        let fraction = if total_frames > 0 {
-            (processed_frames as f32 / total_frames as f32).clamp(0.0, 0.99)
-        } else {
-            0.5
-        };
-        let _ = progress_tx.send(ProgressEvent::Progress {
-            fraction,
-            current_frame: processed_frames,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(progress_tx: &'a Sender<ProgressEvent>, start: Instant, total_frames: u64) -> Self {
+        Self {
+            progress_tx,
+            start,
+            last_ui_emit: start,
             total_frames,
-            fps: current_fps,
-            elapsed_secs: elapsed,
-        });
-        *last_ui_emit = Instant::now();
+        }
+    }
+
+    fn maybe_emit(&mut self, processed_frames: u64) {
+        if self.last_ui_emit.elapsed().as_millis() >= 80
+            || (self.total_frames > 0 && processed_frames >= self.total_frames)
+        {
+            let elapsed = self.start.elapsed().as_secs_f64();
+            let current_fps = if elapsed > 0.001 {
+                processed_frames as f64 / elapsed
+            } else {
+                0.0
+            };
+            let fraction = if self.total_frames > 0 {
+                (processed_frames as f32 / self.total_frames as f32).clamp(0.0, 0.99)
+            } else {
+                0.5
+            };
+            let _ = self.progress_tx.send(ProgressEvent::Progress {
+                fraction,
+                current_frame: processed_frames,
+                total_frames: self.total_frames,
+                fps: current_fps,
+                elapsed_secs: elapsed,
+            });
+            self.last_ui_emit = Instant::now();
+        }
     }
 }
 
@@ -552,33 +567,43 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<bool
     Ok(true)
 }
 
-fn append_encoder_tuning(cmd: &mut std::process::Command, encoder: &str, quality: QualityPreset) {
+fn append_encoder_tuning(
+    cmd: &mut std::process::Command,
+    encoder: &str,
+    quality: QualityPreset,
+    caps: &SystemCaps,
+) {
     let (nvenc_h264, nvenc_hevc, nvenc_av1, qp, crf_264, crf_265, crf_av1) = match quality {
         QualityPreset::High => ("16", "17", "20", "17", "16", "18", "22"),
         QualityPreset::Balanced => ("19", "21", "24", "20", "19", "21", "28"),
         QualityPreset::Compact => ("24", "26", "30", "25", "24", "26", "34"),
     };
     match encoder {
-        "h264_nvenc" => {
-            cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_h264, "-b:v", "0",
-            ]);
-        }
-        "hevc_nvenc" => {
-            cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_hevc, "-b:v", "0",
-            ]);
-        }
-        "av1_nvenc" => {
-            cmd.args([
-                "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", nvenc_av1, "-b:v", "0",
-            ]);
+        "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
+            let cq = match encoder {
+                "h264_nvenc" => nvenc_h264,
+                "hevc_nvenc" => nvenc_hevc,
+                _ => nvenc_av1,
+            };
+            cmd.args(["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", cq, "-b:v", "0"]);
+            if caps.is_nvidia_ada_or_newer() {
+                cmd.args(["-spatial-aq", "1", "-temporal-aq", "1"]);
+                if quality == QualityPreset::High {
+                    cmd.args(["-multipass", "qres"]);
+                }
+                if caps.nvenc_supports_split_encode {
+                    cmd.args(["-split_encode_mode", "auto"]);
+                }
+            }
         }
         "h264_amf" | "hevc_amf" | "av1_amf" => {
             cmd.args(["-quality", "balanced", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]);
         }
         "h264_qsv" | "hevc_qsv" | "av1_qsv" => {
             cmd.args(["-preset", "fast", "-global_quality", qp]);
+        }
+        "h264_vaapi" | "hevc_vaapi" | "av1_vaapi" => {
+            cmd.args(["-qp", qp]);
         }
         "libx264" => {
             cmd.args(["-preset", "fast", "-crf", crf_264]);

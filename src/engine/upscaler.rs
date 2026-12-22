@@ -1,18 +1,17 @@
-use crate::config::{ModelSelection, ProgressEvent, TileSizeOption};
+use crate::config::{ModelSelection, ProgressEvent, TileSizeOption, VramTier};
+use crate::engine::lock_mutex;
 use crate::engine::tensor::{
     TileBlit, TileExtract, blit_tile_crop_rgb24, chw_f16_to_rgb24, chw_f32_to_rgb24,
     extract_tile_rgb24, rgb24_to_chw_f16, rgb24_to_chw_f32,
 };
 use crate::models::resolve_model_path;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use crossbeam_channel::Sender;
 use half::f16;
-use ort::ep::DirectML;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{TensorElementType, TensorRef, ValueType};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelDtype {
@@ -50,12 +49,6 @@ impl Default for UpscalerEngine {
     }
 }
 
-fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
-    mutex
-        .lock()
-        .map_err(|_| anyhow!("Internal lock poisoned ({name})"))
-}
-
 impl UpscalerEngine {
     pub fn new() -> Self {
         Self {
@@ -64,10 +57,10 @@ impl UpscalerEngine {
         }
     }
 
-    /// Ensures the requested model is downloaded (or verified locally) and compiled onto the GPU via DirectML.
     pub fn load_model(
         &self,
         selection: &ModelSelection,
+        nvidia_compute_cap: Option<(u32, u32)>,
         progress_tx: Option<&Sender<ProgressEvent>>,
         cancel: &AtomicBool,
     ) -> Result<()> {
@@ -82,26 +75,14 @@ impl UpscalerEngine {
 
         if let Some(tx) = progress_tx {
             let _ = tx.send(ProgressEvent::Status(format!(
-                "Initializing {} on GPU (DirectML)...",
-                selection.display_label()
+                "Initializing {} ({})...",
+                selection.display_label(),
+                crate::engine::execution_provider_label(nvidia_compute_cap)
             )));
         }
 
         let env = crate::engine::shared_ort_env()?;
-
-        // DirectML requires memory_pattern = false and sequential execution for optimal GPU scheduling
-        let session = Session::builder(&env)
-            .map_err(|e| anyhow!("Failed to create ONNX session builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow!("Failed to set optimization level: {e}"))?
-            .with_memory_pattern(false)
-            .map_err(|e| anyhow!("Failed to disable memory pattern: {e}"))?
-            .with_parallel_execution(false)
-            .map_err(|e| anyhow!("Failed to set sequential execution: {e}"))?
-            .with_execution_providers([DirectML::default().with_device_id(0).build()])
-            .map_err(|e| anyhow!("Failed to register DirectML execution provider: {e}"))?
-            .commit_from_file(&path)
-            .map_err(|e| anyhow!("Failed to load ONNX model from {}: {e}", path.display()))?;
+        let session = crate::engine::create_ort_session(&env, &path, nvidia_compute_cap)?;
 
         let input_meta = session
             .inputs()
@@ -144,7 +125,7 @@ impl UpscalerEngine {
 
     /// Optimal micro-batch size for a given frame resolution so we saturate GPU Tensor Cores
     /// without exceeding VRAM or stalling the video pipeline.
-    pub fn recommended_video_batch(&self, w: usize, h: usize) -> usize {
+    pub fn recommended_video_batch(&self, w: usize, h: usize, vram_tier: VramTier) -> usize {
         let dyn_batch = self
             .loaded
             .lock()
@@ -154,16 +135,7 @@ impl UpscalerEngine {
         if !dyn_batch {
             return 1;
         }
-        let pixels = w.saturating_mul(h);
-        if pixels <= 320 * 240 {
-            8
-        } else if pixels <= 640 * 360 {
-            4
-        } else if pixels <= 854 * 480 {
-            2
-        } else {
-            1
-        }
+        vram_tier.recommended_video_batch(w.saturating_mul(h))
     }
 
     /// Upscales a batch of same-sized RGB24 frames in a single GPU dispatch (or tiled if large).
@@ -174,6 +146,7 @@ impl UpscalerEngine {
         w: usize,
         h: usize,
         tile_opt: TileSizeOption,
+        vram_tier: VramTier,
         outputs: &mut [Vec<u8>],
     ) -> Result<(usize, usize)> {
         ensure!(
@@ -202,11 +175,13 @@ impl UpscalerEngine {
             out.resize(out_frame_bytes, 0);
         }
 
-        let max_tile = tile_opt.max_tile_px(loaded.selection.is_heavy_transformer());
+        let is_heavy = loaded.selection.is_heavy_transformer();
+        let max_tile = tile_opt.max_tile_px(is_heavy, vram_tier);
+        let tier_direct_pixels = vram_tier.max_direct_pixels(is_heavy);
         let max_direct_pixels = if max_tile <= 256 {
-            256 * 256
+            tier_direct_pixels.min(256 * 256)
         } else {
-            640 * 512
+            tier_direct_pixels
         };
         if w * h <= max_direct_pixels {
             if loaded.supports_dynamic_batch || inputs.len() == 1 {
@@ -232,6 +207,7 @@ impl UpscalerEngine {
         w: usize,
         h: usize,
         tile_opt: TileSizeOption,
+        vram_tier: VramTier,
     ) -> Result<(Vec<u8>, usize, usize)> {
         let mut output = Vec::new();
         let (out_w, out_h) = self.upscale_batch_rgb(
@@ -239,6 +215,7 @@ impl UpscalerEngine {
             w,
             h,
             tile_opt,
+            vram_tier,
             std::slice::from_mut(&mut output),
         )?;
         Ok((output, out_w, out_h))
@@ -339,19 +316,7 @@ impl TileJob {
     }
 }
 
-fn run_single_tiled(
-    loaded: &mut LoadedSession,
-    scratch: &mut ScratchBuffers,
-    input_rgb: &[u8],
-    w: usize,
-    h: usize,
-    max_tile: usize,
-    output_rgb: &mut [u8],
-) -> Result<()> {
-    let scale = loaded.scale;
-    let out_w = w * scale;
-    let out_h = h * scale;
-
+fn plan_tiles(w: usize, h: usize, max_tile: usize) -> (usize, usize, Vec<TileJob>) {
     // Choose uniform tile dimensions (multiple of 16) so DirectML reuses compiled GPU kernels.
     const PAD: usize = 16;
     let tile_core = max_tile.saturating_sub(2 * PAD).max(64);
@@ -381,6 +346,24 @@ fn run_single_tiled(
         }
         y += step_y;
     }
+
+    (tile_w, tile_h, tiles)
+}
+
+fn run_single_tiled(
+    loaded: &mut LoadedSession,
+    scratch: &mut ScratchBuffers,
+    input_rgb: &[u8],
+    w: usize,
+    h: usize,
+    max_tile: usize,
+    output_rgb: &mut [u8],
+) -> Result<()> {
+    let scale = loaded.scale;
+    let out_w = w * scale;
+    let out_h = h * scale;
+
+    let (tile_w, tile_h, tiles) = plan_tiles(w, h, max_tile);
 
     // Process up to 4 tiles per GPU batch when the model supports dynamic batching, else 1 tile.
     let tile_batch: usize = if loaded.supports_dynamic_batch { 4 } else { 1 };
@@ -494,4 +477,26 @@ fn run_single_tiled(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_tiles_covers_full_image_with_uniform_16px_aligned_tiles() {
+        let (tile_w, tile_h, tiles) = plan_tiles(1000, 600, 512);
+        assert_eq!(tile_w % 16, 0);
+        assert_eq!(tile_h % 16, 0);
+        assert!(tile_w <= 512 && tile_h <= 512);
+
+        let covered_area: usize = tiles.iter().map(|t| t.valid_w * t.valid_h).sum();
+        assert_eq!(covered_area, 1000 * 600);
+        for t in &tiles {
+            assert!(t.valid_x0 + t.valid_w <= 1000);
+            assert!(t.valid_y0 + t.valid_h <= 600);
+            assert!(t.src_x0 <= t.valid_x0);
+            assert!(t.src_y0 <= t.valid_y0);
+        }
+    }
 }

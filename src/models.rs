@@ -60,7 +60,6 @@ pub fn is_model_cached(selection: &ModelSelection) -> bool {
     }
 }
 
-/// Scans `%LOCALAPPDATA%\velox\models` for any user-supplied `.onnx` models not in the built-in list.
 pub fn discover_custom_models() -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(models_dir()) else {
         return Vec::new();
@@ -86,7 +85,6 @@ pub fn discover_custom_models() -> Vec<PathBuf> {
     custom
 }
 
-/// Copies a dropped `.onnx` file into `%LOCALAPPDATA%\velox\models` and returns its installed path.
 pub fn install_custom_model(source: &Path) -> Result<PathBuf> {
     let fname = source
         .file_name()
@@ -106,7 +104,6 @@ pub fn install_custom_model(source: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Ensures the requested model (built-in preset or local custom ONNX) exists and returns its path.
 pub fn resolve_model_path(
     selection: &ModelSelection,
     progress_tx: Option<&Sender<ProgressEvent>>,
@@ -124,7 +121,6 @@ pub fn resolve_model_path(
     }
 }
 
-/// Returns `(cached_file_count, total_bytes)` for all `.onnx` models in the local cache directory.
 pub fn cached_models_summary() -> (usize, u64) {
     let Ok(entries) = fs::read_dir(models_dir()) else {
         return (0, 0);
@@ -144,7 +140,6 @@ pub fn cached_models_summary() -> (usize, u64) {
     (count, bytes)
 }
 
-/// Ensures the requested upscaling/restoration ONNX model exists locally.
 pub fn ensure_model(
     preset: ModelPreset,
     progress_tx: Option<&Sender<ProgressEvent>>,
@@ -161,7 +156,6 @@ pub fn ensure_model(
     Ok(path)
 }
 
-/// Ensures the RIFE v4.25 frame interpolation ONNX model exists locally.
 pub fn ensure_rife_model(
     progress_tx: Option<&Sender<ProgressEvent>>,
     cancel: &AtomicBool,

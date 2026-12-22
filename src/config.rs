@@ -361,15 +361,9 @@ impl TileSizeOption {
         }
     }
 
-    pub fn max_tile_px(self, is_heavy_transformer: bool) -> usize {
+    pub fn max_tile_px(self, is_heavy_transformer: bool, vram_tier: VramTier) -> usize {
         match self {
-            Self::Auto => {
-                if is_heavy_transformer {
-                    256
-                } else {
-                    512
-                }
-            }
+            Self::Auto => vram_tier.auto_max_tile_px(is_heavy_transformer),
             Self::Px256 => 256,
             Self::Px512 => 512,
         }
@@ -549,7 +543,6 @@ pub fn infer_scale_from_filename(path: &Path) -> usize {
     }
 }
 
-/// Persisted user preferences stored in `%LOCALAPPDATA%\velox\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -665,9 +658,88 @@ impl UpscaleRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramTier {
+    Low,
+    Medium,
+    High,
+}
+
+impl VramTier {
+    pub fn from_vram_mib(vram_mib: Option<u64>) -> Self {
+        match vram_mib {
+            Some(mib) if mib >= 15_360 => Self::High,
+            Some(mib) if mib < 7_680 => Self::Low,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn auto_max_tile_px(self, is_heavy_transformer: bool) -> usize {
+        match (self, is_heavy_transformer) {
+            (Self::High, true) => 384,
+            (Self::High, false) => 768,
+            (Self::Medium, true) => 256,
+            (Self::Medium, false) => 512,
+            (Self::Low, true) => 192,
+            (Self::Low, false) => 384,
+        }
+    }
+
+    pub fn max_direct_pixels(self, is_heavy_transformer: bool) -> usize {
+        match (self, is_heavy_transformer) {
+            (Self::High, true) => 384 * 384,
+            (Self::High, false) => 1280 * 720,
+            (Self::Medium, true) => 256 * 256,
+            (Self::Medium, false) => 640 * 512,
+            (Self::Low, true) => 192 * 192,
+            (Self::Low, false) => 512 * 384,
+        }
+    }
+
+    pub fn recommended_video_batch(self, pixels: usize) -> usize {
+        match self {
+            Self::High => {
+                if pixels <= 320 * 240 {
+                    12
+                } else if pixels <= 640 * 360 {
+                    6
+                } else if pixels <= 854 * 480 {
+                    4
+                } else if pixels <= 1280 * 720 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Medium => {
+                if pixels <= 320 * 240 {
+                    8
+                } else if pixels <= 640 * 360 {
+                    4
+                } else if pixels <= 854 * 480 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Low => {
+                if pixels <= 320 * 240 {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemCaps {
     pub gpu_name: String,
+    pub vram_tier: VramTier,
+    pub nvidia_compute_cap: Option<(u32, u32)>,
+    pub nvenc_supports_split_encode: bool,
+    pub vaapi_device: Option<String>,
     pub h264_encoder: &'static str,
     pub h265_encoder: &'static str,
     pub av1_encoder: &'static str,
@@ -682,6 +754,10 @@ impl SystemCaps {
             VideoCodec::H265 => self.h265_encoder,
             VideoCodec::Av1 => self.av1_encoder,
         }
+    }
+
+    pub fn is_nvidia_ada_or_newer(&self) -> bool {
+        self.nvidia_compute_cap.is_some_and(|cc| cc >= (8, 9))
     }
 }
 
@@ -788,5 +864,26 @@ mod tests {
             },
         };
         assert_eq!(req.output_path(), PathBuf::from("C:/out/clip_velox_4x_60fps.mp4"));
+    }
+
+    #[test]
+    fn vram_tiers_and_auto_tile_sizing() {
+        assert_eq!(VramTier::from_vram_mib(Some(16_303)), VramTier::High);
+        assert_eq!(VramTier::from_vram_mib(Some(12_288)), VramTier::Medium);
+        assert_eq!(VramTier::from_vram_mib(Some(8_192)), VramTier::Medium);
+        assert_eq!(VramTier::from_vram_mib(Some(6_144)), VramTier::Low);
+        assert_eq!(VramTier::from_vram_mib(None), VramTier::Medium);
+
+        assert_eq!(TileSizeOption::Auto.max_tile_px(false, VramTier::High), 768);
+        assert_eq!(TileSizeOption::Auto.max_tile_px(true, VramTier::High), 384);
+        assert_eq!(TileSizeOption::Auto.max_tile_px(false, VramTier::Medium), 512);
+        assert_eq!(TileSizeOption::Auto.max_tile_px(false, VramTier::Low), 384);
+        assert_eq!(TileSizeOption::Px256.max_tile_px(false, VramTier::High), 256);
+
+        assert_eq!(VramTier::High.max_direct_pixels(false), 1280 * 720);
+        assert_eq!(VramTier::Low.max_direct_pixels(true), 192 * 192);
+        assert_eq!(VramTier::High.recommended_video_batch(320 * 240), 12);
+        assert_eq!(VramTier::Medium.recommended_video_batch(640 * 360), 4);
+        assert_eq!(VramTier::Low.recommended_video_batch(640 * 360), 1);
     }
 }

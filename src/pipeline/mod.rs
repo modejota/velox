@@ -42,7 +42,9 @@ pub fn run_upscale_batch(
         }
 
         let result = match request.media.kind {
-            MediaKind::Image => image_pipe::upscale_image(&engine, &request, &progress_tx, &cancel),
+            MediaKind::Image => {
+                image_pipe::upscale_image(&engine, &request, &caps, &progress_tx, &cancel)
+            }
             MediaKind::Video => {
                 video_pipe::upscale_video(&engine, &rife, &request, &caps, &progress_tx, &cancel)
             }

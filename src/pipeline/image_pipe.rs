@@ -1,4 +1,4 @@
-use crate::config::{ImageFormat, ProgressEvent, QualityPreset, UpscaleRequest};
+use crate::config::{ImageFormat, ProgressEvent, QualityPreset, SystemCaps, UpscaleRequest};
 use crate::engine::UpscalerEngine;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::Sender;
@@ -64,12 +64,13 @@ pub fn resize_rgb24_simd_into(
 pub fn upscale_image(
     engine: &UpscalerEngine,
     request: &UpscaleRequest,
+    caps: &SystemCaps,
     progress_tx: &Sender<ProgressEvent>,
     cancel: &AtomicBool,
 ) -> Result<(PathBuf, f64, Option<f64>)> {
     let start = Instant::now();
 
-    engine.load_model(&request.model, Some(progress_tx), cancel)?;
+    engine.load_model(&request.model, caps.nvidia_compute_cap, Some(progress_tx), cancel)?;
     if cancel.load(Ordering::Relaxed) {
         bail!("Cancelled");
     }
@@ -113,6 +114,7 @@ pub fn upscale_image(
         src_w as usize,
         src_h as usize,
         request.advanced.tile_size,
+        caps.vram_tier,
     )?;
 
     if cancel.load(Ordering::Relaxed) {
@@ -152,7 +154,7 @@ pub fn upscale_image(
             resize_simd(&alpha, src_w, src_h, target_w, target_h, PixelType::U8)?;
         let pixels = (target_w as usize) * (target_h as usize);
         let mut rgba = Vec::with_capacity(pixels * 4);
-        for (rgb, &a) in final_rgb.chunks_exact(3).zip(resized_alpha.iter()) {
+        for (rgb, &a) in final_rgb.as_chunks::<3>().0.iter().zip(resized_alpha.iter()) {
             rgba.extend_from_slice(rgb);
             rgba.push(a);
         }

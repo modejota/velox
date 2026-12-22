@@ -32,8 +32,6 @@ const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Headless CLI mode for scripting / benchmarking:
-    //   velox --upscale <path> [--res 2x|4x|1080p|1440p|4k] [--codec h264|h265|av1] [--fmt png|webp|jpg] [--model fast|ultra|anime]
     if let Some(pos) = args.iter().position(|a| a == "--upscale")
         && let Some(input) = args.get(pos + 1)
     {

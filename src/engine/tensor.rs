@@ -62,7 +62,6 @@ fn rgb24_to_chw_with_lut<T: Copy + Send + Sync>(
         });
 }
 
-/// Monomorphized safe planar CHW -> packed HWC RGB24 conversion with Rayon row parallelism.
 fn chw_to_rgb24_with<T: Copy + Sync>(
     src_chw: &[T],
     dst_rgb: &mut [u8],
@@ -103,28 +102,22 @@ fn chw_to_rgb24_with<T: Copy + Sync>(
         });
 }
 
-/// Converts packed HWC RGB24 (`w * h * 3`) into planar CHW FP16 (`3 * w * h`)
-/// using an L1-resident LUT and Rayon parallel row chunks.
 pub fn rgb24_to_chw_f16(src_rgb: &[u8], dst_chw: &mut [f16], w: usize, h: usize) {
     rgb24_to_chw_with_lut(src_rgb, dst_chw, w, h, u8_to_f16_lut());
 }
 
-/// Converts packed HWC RGB24 (`w * h * 3`) into planar CHW FP32 (`3 * w * h`).
 pub fn rgb24_to_chw_f32(src_rgb: &[u8], dst_chw: &mut [f32], w: usize, h: usize) {
     rgb24_to_chw_with_lut(src_rgb, dst_chw, w, h, u8_to_f32_lut());
 }
 
-/// Converts planar CHW FP16 (`3 * w * h`) back to packed HWC RGB24 (`w * h * 3`).
 pub fn chw_f16_to_rgb24(src_chw: &[f16], dst_rgb: &mut [u8], w: usize, h: usize) {
     chw_to_rgb24_with(src_chw, dst_rgb, w, h, f16::to_f32);
 }
 
-/// Converts planar CHW FP32 (`3 * w * h`) back to packed HWC RGB24 (`w * h * 3`).
 pub fn chw_f32_to_rgb24(src_chw: &[f32], dst_rgb: &mut [u8], w: usize, h: usize) {
     chw_to_rgb24_with(src_chw, dst_rgb, w, h, |v| v);
 }
 
-/// Source rectangle for extracting a fixed-size tile from an RGB24 frame.
 #[derive(Debug, Clone, Copy)]
 pub struct TileExtract {
     pub x0: usize,
@@ -163,14 +156,13 @@ pub fn extract_tile_rgb24(
 
         if valid_w < rect.tile_w {
             let last_px = &src_row[(src_w - 1) * 3..];
-            for dst_px in dst_row[valid_bytes..].chunks_exact_mut(3) {
+            for dst_px in dst_row[valid_bytes..].as_chunks_mut::<3>().0 {
                 dst_px.copy_from_slice(last_px);
             }
         }
     }
 }
 
-/// Region parameters for blitting an upscaled tile interior crop onto the output canvas.
 #[derive(Debug, Clone, Copy)]
 pub struct TileBlit {
     pub src_x: usize,
@@ -242,7 +234,6 @@ mod tests {
         chw_f32_to_rgb24(&chw, &mut dst, w, h);
         assert_eq!(dst, src);
 
-        // Verify out-of-range values clamp cleanly to [0, 255]
         let extreme = [-0.5f32, 1.5, 0.5];
         let mut out = [0u8; 3];
         chw_f32_to_rgb24(&extreme, &mut out, 1, 1);
@@ -257,12 +248,10 @@ mod tests {
 
     #[test]
     fn extract_and_blit_tile_with_edge_clamping() {
-        // 2x2 image with distinct pixels
         let src = [
-            10, 20, 30, 40, 50, 60, // row 0
-            70, 80, 90, 100, 110, 120, // row 1
+            10, 20, 30, 40, 50, 60,
+            70, 80, 90, 100, 110, 120,
         ];
-        // Extract 3x3 starting at (1, 0) -> x clamps to col 1, y clamps to row 1
         let mut tile = vec![0u8; 3 * 3 * 3];
         extract_tile_rgb24(
             &src,
@@ -276,12 +265,9 @@ mod tests {
             },
             &mut tile,
         );
-        // Row 0 of tile should be 3 copies of pixel (1, 0) = [40, 50, 60]
         assert_eq!(&tile[0..9], &[40, 50, 60, 40, 50, 60, 40, 50, 60]);
-        // Row 2 of tile should be 3 copies of pixel (1, 1) = [100, 110, 120]
         assert_eq!(&tile[18..27], &[100, 110, 120, 100, 110, 120, 100, 110, 120]);
 
-        // Blit 1x2 interior crop from tile into a 2x2 destination at (1, 0)
         let mut dst = vec![0u8; 2 * 2 * 3];
         blit_tile_crop_rgb24(
             &tile,
