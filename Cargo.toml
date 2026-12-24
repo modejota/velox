@@ -6,7 +6,6 @@ rust-version = "1.100"
 description = "Blazing-fast native Rust + GPUI AI image and video upscaler"
 license = "MIT"
 repository = "https://github.com/modejota/velox"
-homepage = "https://github.com/modejota/velox"
 readme = "README.md"
 keywords = ["upscaler", "onnx", "gpui", "rife", "super-resolution"]
 categories = ["multimedia::images", "multimedia::video"]
