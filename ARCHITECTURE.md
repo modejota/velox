@@ -36,7 +36,7 @@ This document explains how Velox is structured, its core invariants, hardware-ad
 ## Core Invariants
 
 1. **100% Safe Rust**: `#![forbid(unsafe_code)]` is enforced in `src/main.rs`. Keep all new code safe.
-2. **Strict Lints**: `task check` runs `cargo clippy --all-targets -- -D warnings` and `cargo test`. Zero `#[allow(clippy::...)]` attributes are used in `src/`.
+2. **Strict Lints**: `task check` runs `cargo clippy --all-targets -- -D warnings` and `cargo test` with zero warnings.
 3. **Zero Temp Disk Frames**: Video decoding and encoding stream raw `rgb24` frames over pipes using bounded, pre-allocated `crossbeam-channel` buffer pools (`in_pool` / `out_pool`). Never write intermediate video frames to disk.
 4. **Atomic Model Downloads**: `src/models.rs` downloads `.onnx` weights into `.part` files guarded by `TempFileGuard` and atomically renames on completion (removing any existing target first on Windows).
 5. **Cross-Platform (Windows 10/11 + Linux / Ubuntu 24.04+)**:
@@ -50,27 +50,29 @@ This document explains how Velox is structured, its core invariants, hardware-ad
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | Global `MiMalloc` allocator, `#![forbid(unsafe_code)]`, headless `--upscale` CLI runner, and GPUI window bootstrap. |
-| `src/config.rs` | Domain enums (`TargetResolution`, `ImageFormat`, `VideoCodec`, `TargetFps`, `ModelPreset`, `ModelSelection`, `TileSizeOption`, `QualityPreset`, `AudioMode`, `ThemeMode`), `VramTier` parameter tables, `SystemCaps`, `UpscaleRequest`, `ProgressEvent`, and `AppSettings` JSON persistence (`settings.json`). |
-| `src/models.rs` | Built-in & RIFE model URLs, cache paths, custom `.onnx` discovery/installation, and resumable/cancellable HTTP downloads (`ureq`). |
+| `src/main.rs` | Global `MiMalloc` allocator, `#![forbid(unsafe_code)]`, headless `--upscale` CLI runner (`--res`, `--width`, `--height`), and GPUI resizable window bootstrap with restored bounds. |
+| `src/logging.rs` | Debug-only rolling session logger (`%LOCALAPPDATA%\velox\velox.log`), compiled out in release builds. |
+| `src/config.rs` | Domain enums (`TargetResolution` incl. `Custom`, `CustomResolution`, `ImageFormat`, `VideoCodec`, `TargetFps`, `ModelPreset`, `ModelSelection`, `TileSizeOption`, `QualityPreset`, `AudioMode`, `ThemeMode`), `VramTier` parameter tables, `SystemCaps`, non-destructive `UpscaleRequest::output_path()`, `ProgressEvent`, and `AppSettings` JSON persistence (`settings.json` incl. window bounds). |
+| `src/models.rs` | Built-in & RIFE model URLs, cache paths, custom `.onnx` discovery/installation (ignoring `*_fp32_cache.onnx`), and resumable/cancellable HTTP downloads (`ureq`). |
 | `src/engine/mod.rs` | Singleton `ort::environment::Environment` (`shared_ort_env`), `create_ort_session` (EP selection & fallback), `execution_provider_label`, and shared `lock_mutex`. |
-| `src/engine/upscaler.rs` | `UpscalerEngine`, FP16/FP32 dtype & dynamic-batch auto-detection, direct vs. tiled inference (`plan_tiles`), reusable `ScratchBuffers`. |
+| `src/engine/upscaler.rs` | `UpscalerEngine`, dtype / dynamic-batch / fixed-size / scale auto-detection, non-neutral `[64, 128, 192]` probe, padded direct and tiled inference, automatic OOM/corrupt-output recovery, on-disk FP32 cache (`*_fp32_cache.onnx`), lock-free `AtomicU8` runtime provider telemetry, and reusable `ScratchBuffers`. |
+| `src/engine/fp32.rs` | Parallel Rayon FP16 → FP32 ONNX protobuf rewrite for architectures (e.g. HAT-L) that overflow in half precision. |
 | `src/engine/interpolator.rs` | `RifeInterpolator` (Practical-RIFE v4.25 `vs-mlrt` v2), `PaddedDims` (64px alignment), strided MAD scene-cut detector, 7-channel `(I0, I1, t)` packing. |
-| `src/engine/tensor.rs` | Parallel `rayon` + L1-resident 256-entry LUT `RGB24 ↔ CHW` (`f16`/`f32`) conversion and clamp-to-edge tile extract/blit helpers. |
+| `src/engine/tensor.rs` | Fused parallel `rayon` reflect-padded tile extraction (`RGB24 → CHW` via L1 256-entry LUT) and direct cropped `CHW → RGB24` unpack (via 64 KiB `f16 → u8` LUT + single-pass NaN/Inf check and RGB channel-sum accumulation). |
 | `src/pipeline/mod.rs` | `run_upscale_batch` — dispatches queued `UpscaleRequest`s to image or video pipelines and aggregates progress/cancellation. |
-| `src/pipeline/probe.rs` | `detect_system_caps`, `GpuVendor`, `select_encoders`, `nvidia-smi` `(name, memory.total, compute_cap)` parsing, `lspci` Linux GPU detection, `/dev/dri/renderD*` VAAPI detection, FFmpeg flag probing, `ffprobe` media inspection, and video thumbnail extraction. |
-| `src/pipeline/image_pipe.rs` | Image decoding, alpha-channel separation & Lanczos3 SIMD resize (`fast_image_resize`), AI upscaling, and PNG/WebP/JPEG encoding. |
-| `src/pipeline/video_pipe.rs` | 3-stage streaming video pipeline (`spawn_decoder`, `spawn_encoder`, `FrameEmitter`, `ProgressTracker`), optional arbitrary-FPS RIFE interpolation, batched GPU upscaling, and hardware encoder tuning. |
+| `src/pipeline/probe.rs` | `detect_system_caps`, `GpuVendor`, `select_encoders`, `nvidia-smi` `(name, memory.total, compute_cap)` parsing, `lspci` Linux GPU detection, `/dev/dri/renderD*` VAAPI detection, FFmpeg flag probing, EXIF upright image dimensions, `ffprobe` video inspection (including display-matrix rotation & audio codec), and video thumbnail extraction. |
+| `src/pipeline/image_pipe.rs` | EXIF-upright image decoding, parallel alpha-channel separation & Lanczos3 SIMD resize (`fast_image_resize`), AI upscaling, pre-GPU format size validation, and atomic PNG/WebP/JPEG encoding. |
+| `src/pipeline/video_pipe.rs` | 3-stage streaming video pipeline (`spawn_decoder`, `spawn_encoder`, async stderr drainers, `FrameEmitter`, `ProgressTracker`), optional arbitrary-FPS RIFE interpolation, batched GPU upscaling, MP4-incompatible audio codec fallback to AAC, and hardware encoder tuning. |
 | `src/ui/mod.rs` | UI module exports. |
-| `src/ui/app.rs` | `VeloxApp` state, `JobState`, keyboard shortcuts, drag-and-drop & file-picker handlers, background worker polling, and top-level `Render`. |
+| `src/ui/app.rs` | `VeloxApp` state, `JobState`, keyboard shortcuts (incl. direct numeric typing for custom resolution), drag-and-drop & file-picker handlers, window bounds persistence, scrollable content layout with scrollbar thumb, pinned footer, and background worker polling. |
 | `src/ui/theme.rs` | `Palette` (light/dark tokens), `c()` helper, font constants. |
 | `src/ui/components.rs` | Reusable GPUI widgets (`styled_chip`, `segment_chip`, `compact_chip`, `corner_bracket`, `control_row`, `advanced_row`, `spec_row`, `intensity_dot`, `legend_item`, `format_bytes`). |
-| `src/ui/titlebar.rs` | Custom frameless titlebar, theme toggle, window controls. |
-| `src/ui/dropzone.rs` | Empty drop zone and loaded media / batch queue card. |
-| `src/ui/compare.rs` | Interactive Before/After split-slider comparison overlay. |
-| `src/ui/controls.rs` | Scale dial, image format / video codec selector, model dropdown & info popover, and video FPS interpolation row. |
-| `src/ui/advanced.rs` | Collapsible Advanced drawer (tile size, quality preset, audio mode, output directory, model cache manager). |
-| `src/ui/footer.rs` | Status/progress/error banners and primary action button. |
+| `src/ui/titlebar.rs` | Custom frameless draggable titlebar, active provider badge (`CUDA`/`DML`/`CPU`), theme toggle, and window controls. |
+| `src/ui/dropzone.rs` | Empty drop zone, loaded media card with `+ ADD`, and removable batch queue chips. |
+| `src/ui/compare.rs` | Interactive Before/After split-slider comparison overlay with `1×`/`2×`/`4×` + wheel zoom and drag-to-pan. |
+| `src/ui/controls.rs` | Scale dial with aspect-locked `W × H` custom resolution editor, image format / video codec selector, model dropdown & info popover, and video FPS interpolation row. |
+| `src/ui/advanced.rs` | Collapsible Advanced drawer (auto-scrolling into view; tile size, quality preset, audio mode, output directory, model cache manager). |
+| `src/ui/footer.rs` | Pinned status/progress/done/error banners (`COMPARE`, `SHOW FILE` / `OPEN FOLDER`) and `Clear` / `Enhance` / `Cancel` action buttons. |
 
 ---
 
@@ -83,7 +85,14 @@ When loading a model, `create_ort_session` selects the best available execution 
 - **Windows**: `CUDA` (if NVIDIA GPU detected and CUDA 13 + cuDNN 9 DLLs are installed) → **`DirectML`** with `PerformancePreference::HighPerformance` (so multi-GPU laptops choose the discrete GPU over the iGPU).
   - *DirectML quirk*: Requires `with_memory_pattern(false)` and `with_parallel_execution(false)` for stable scheduling.
 - **Linux**: `CUDA` (if NVIDIA GPU detected and CUDA 13 + cuDNN 9 `.so`s are installed) → **`CPU`**.
-- **CUDA EP Optimizations**: Always enables `prefer_nhwc(true)`, `fuse_conv_bias(true)`, `conv_max_workspace(true)`, and `ConvAlgorithmSearch::Heuristic`. On NVIDIA Ampere / Ada / Blackwell (`compute_cap >= (8, 0)`), also enables **`with_tf32(true)`** (accelerating FP32 models on Tensor Cores) and **Flash / cuDNN Flash / Efficient Attention** (`AttentionBackend`).
+- **CUDA EP Optimizations**: Keeps `prefer_nhwc`, `fuse_conv_bias` and `conv_max_workspace` **off** (NHWC breaks DAT shape inference; bias fusion makes cuDNN fail or return noise) with `ConvAlgorithmSearch::Heuristic`. On NVIDIA Ampere / Ada / Blackwell (`compute_cap >= (8, 0)`), also enables **`with_tf32(true)`** (accelerating FP32 models on Tensor Cores) and **Flash / cuDNN Flash / Efficient Attention** (`AttentionBackend`).
+
+### Inference invariants
+
+- Model inputs are always padded to 64px multiples (window-attention models reject other sizes); padding is cropped from the output.
+- The scale factor and any static input size are read from the model with a probe inference, never assumed.
+- Output with NaN/inf (all models) or a large color shift (built-in presets) is an error, never saved.
+- Recovery order: smaller tiles on out-of-memory, FP32 for corrupted FP16 output, then CUDA → DirectML / CPU. Nomos HAT-L starts in FP32.
 
 ### 2. VRAM Tiers (`VramTier` in `src/config.rs`)
 
@@ -108,9 +117,9 @@ Detected from `nvidia-smi` total VRAM (`>= 15_360 MiB` → `High`, `< 7_680 MiB`
 
 ### Adding a New Built-In ONNX Model
 1. Add a variant to `ModelPreset` in `src/config.rs` and include it in `ModelPreset::ALL`.
-2. Implement its `label()`, `tag()`, `filename()`, `download_url()`, `native_scale()`, `approx_size_mb()`, `intensity()`, `summary()`, and `is_heavy_transformer()` arms.
+2. Implement its `label()`, `tag()`, `filename()`, `file_slug()`, `download_url()`, `native_scale()`, `approx_size_mb()`, `intensity()`, `summary()`, and `is_heavy_transformer()` arms.
 3. Add a CLI alias in `run_cli` (`src/main.rs`) if desired.
-4. No engine changes are needed — `UpscalerEngine` auto-detects `FP16`/`FP32` dtype and dynamic vs. static batching from the ONNX input tensor metadata.
+4. No engine changes are needed — `UpscalerEngine` auto-detects dtype, batching, static input size and scale from the model. FP32 transformers get 256px auto tiles.
 
 ### Adding a New Execution Provider (e.g. TensorRT / NVRTX / WebGPU)
 1. Gate the `ort` feature by target OS in `Cargo.toml`.

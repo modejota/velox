@@ -9,9 +9,6 @@
   DirectML / CUDA GPU Inference · Hardware NVENC / AMF / QSV / VAAPI · RIFE Frame Interpolation
 </p>
 
-<!-- Add a screenshot of the app at assets/showcase.png to display it here -->
-<!-- <p align="center"><img src="assets/showcase.png" width="420" alt="Velox Showcase" /></p> -->
-
 ---
 
 ## Overview
@@ -22,7 +19,7 @@
 
 - **Local GPU AI Inference**: Runs open-weight ONNX super-resolution, restoration, and frame interpolation models directly in-process via **CUDA** / **DirectML** on Windows and **CUDA** (with CPU fallback) on Linux.
 - **Zero-Disk Video Pipeline**: Streams frames directly from FFmpeg hardware decode through GPU inference into hardware-encoded output (`NVENC`, `AMF`, `QSV`, `VAAPI`, or CPU fallback) with lossless audio copy.
-- **Interactive Desktop UI**: Light/Dark theme, live image & video thumbnails, interactive Before/After split-slider comparison, drag-and-drop batch queue, custom `.onnx` model auto-discovery, and persistent settings.
+- **Interactive Desktop UI**: Light/Dark theme, resizable window with persistent layout, live image & video thumbnails, zoomable/pannable Before/After split-slider comparison, aspect-locked custom resolutions, drag-and-drop batch queue, custom `.onnx` model auto-discovery, and non-destructive output naming.
 - **Scriptable CLI**: Run headless image or video jobs from the terminal.
 
 ---
@@ -76,6 +73,9 @@ task dist     # Build & package portable release archive in dist/
 ```bash
 # Upscale an image 4x with UltraSharp v2
 velox --upscale photo.jpg --res 4x --fmt png --model ultrasharp
+
+# Upscale to a custom width (preserving aspect ratio)
+velox --upscale photo.jpg --width 2560 --fmt png --model dat
 
 # Denoise a noisy image at 1x with SCUNet
 velox --upscale noisy.png --res 1x --fmt png --model denoise

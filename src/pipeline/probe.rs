@@ -71,7 +71,7 @@ pub fn detect_system_caps() -> SystemCaps {
         "CPU"
     };
 
-    SystemCaps {
+    let caps = SystemCaps {
         gpu_name,
         vram_tier,
         nvidia_compute_cap,
@@ -82,7 +82,23 @@ pub fn detect_system_caps() -> SystemCaps {
         av1_encoder,
         hw_accel_label,
         has_ffmpeg,
-    }
+    };
+
+    crate::debug_log!(
+        "INFO",
+        "SystemCaps: gpu={}, vram_tier={:?}, nvidia_cc={:?}, ep_expected={}, video_hw={} ({}/{}/{}), ffmpeg={}",
+        caps.gpu_name,
+        caps.vram_tier,
+        caps.nvidia_compute_cap,
+        crate::engine::execution_provider_label(caps.nvidia_compute_cap),
+        caps.hw_accel_label,
+        caps.h264_encoder,
+        caps.h265_encoder,
+        caps.av1_encoder,
+        caps.has_ffmpeg
+    );
+
+    caps
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,12 +293,30 @@ fn detect_non_nvidia_gpu_name() -> Option<String> {
     None
 }
 
+/// Header-only image size after EXIF orientation, matching what the image pipeline outputs.
+fn upright_dimensions(path: &Path) -> image::ImageResult<(u32, u32)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    reader.no_limits();
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    Ok(match decoder.orientation()? {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    })
+}
+
 pub fn probe_media(path: &Path) -> Result<MediaInfo> {
     let kind = MediaKind::from_path(path)
         .with_context(|| format!("Unsupported media file: {}", path.display()))?;
     match kind {
         MediaKind::Image => {
-            let (width, height) = image::image_dimensions(path)
+            let (width, height) = upright_dimensions(path)
                 .with_context(|| format!("Failed to read image dimensions: {}", path.display()))?;
             Ok(MediaInfo {
                 path: path.to_path_buf(),
@@ -293,6 +327,7 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
                 fps: None,
                 frame_count: Some(1),
                 duration_secs: None,
+                audio_codec: None,
             })
         }
         MediaKind::Video => probe_video(path),
@@ -307,12 +342,49 @@ struct FfprobeOutput {
 
 #[derive(Deserialize)]
 struct FfprobeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     nb_frames: Option<String>,
     duration: Option<String>,
+    tags: Option<FfprobeStreamTags>,
+    side_data_list: Option<Vec<FfprobeSideData>>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStreamTags {
+    rotate: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<i32>,
+}
+
+/// Extracts display rotation in degrees from stream side_data or legacy `rotate` tag.
+fn stream_rotation_degrees(stream: &FfprobeStream) -> i32 {
+    if let Some(ref list) = stream.side_data_list
+        && let Some(rot) = list.iter().find_map(|sd| sd.rotation)
+    {
+        return rot;
+    }
+    stream
+        .tags
+        .as_ref()
+        .and_then(|t| t.rotate.as_deref())
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+fn apply_video_rotation(width: u32, height: u32, rotation_deg: i32) -> (u32, u32) {
+    if rotation_deg.rem_euclid(180) == 90 {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,10 +397,8 @@ fn probe_video(path: &Path) -> Result<MediaInfo> {
         .args([
             "-v",
             "error",
-            "-select_streams",
-            "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,duration",
+            "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration:stream_tags=rotate:stream_side_data=rotation",
             "-show_entries",
             "format=duration",
             "-of",
@@ -345,13 +415,21 @@ fn probe_video(path: &Path) -> Result<MediaInfo> {
 
     let parsed: FfprobeOutput =
         serde_json::from_slice(&output.stdout).context("Failed to parse ffprobe JSON")?;
-    let stream = parsed
-        .streams
-        .and_then(|s| s.into_iter().next())
+    let streams = parsed.streams.unwrap_or_default();
+    let audio_codec = streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"))
+        .and_then(|s| s.codec_name.clone());
+    let stream = streams
+        .into_iter()
+        .find(|s| s.codec_type.as_deref() == Some("video") || s.width.is_some())
         .context("No video stream found in file")?;
 
-    let width = stream.width.context("Missing video width")?;
-    let height = stream.height.context("Missing video height")?;
+    let coded_width = stream.width.context("Missing video width")?;
+    let coded_height = stream.height.context("Missing video height")?;
+    // FFmpeg auto-rotates frames on decode by default, so match its upright output dimensions.
+    let (width, height) =
+        apply_video_rotation(coded_width, coded_height, stream_rotation_degrees(&stream));
 
     let fps = stream
         .avg_frame_rate
@@ -389,6 +467,7 @@ fn probe_video(path: &Path) -> Result<MediaInfo> {
         fps: Some(fps),
         frame_count,
         duration_secs,
+        audio_codec,
     })
 }
 
@@ -428,7 +507,21 @@ fn parse_fraction(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuVendor, NvidiaGpuInfo, parse_fraction, parse_nvidia_smi_output, select_encoders};
+    use super::{
+        GpuVendor, NvidiaGpuInfo, apply_video_rotation, parse_fraction, parse_nvidia_smi_output,
+        select_encoders,
+    };
+
+    #[test]
+    fn video_rotation_swaps_dimensions_on_quarter_turns() {
+        assert_eq!(apply_video_rotation(1920, 1080, 0), (1920, 1080));
+        assert_eq!(apply_video_rotation(1920, 1080, 180), (1920, 1080));
+        assert_eq!(apply_video_rotation(1920, 1080, -180), (1920, 1080));
+        assert_eq!(apply_video_rotation(1920, 1080, 90), (1080, 1920));
+        assert_eq!(apply_video_rotation(1920, 1080, -90), (1080, 1920));
+        assert_eq!(apply_video_rotation(1920, 1080, 270), (1080, 1920));
+        assert_eq!(apply_video_rotation(1920, 1080, -270), (1080, 1920));
+    }
 
     #[test]
     fn parses_valid_and_invalid_fractions() {

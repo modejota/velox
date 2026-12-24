@@ -37,7 +37,10 @@ pub fn upscale_video(
     let target_fps = request.target_fps.resolve_output_fps(src_fps);
     let out_fps = target_fps.unwrap_or(src_fps);
 
-    let (target_w, target_h) = request.resolution.compute_dims(src_w, src_h, true);
+    let (target_w, target_h) =
+        request
+            .resolution
+            .compute_dims(src_w, src_h, true, request.custom_resolution);
     // Pure frame interpolation mode (1× scale with non-denoise model + FPS boost): skip SR model!
     let skip_upscaler = request.resolution == TargetResolution::Scale1x
         && request.model != ModelSelection::Preset(ModelPreset::ScuNetDenoise)
@@ -99,8 +102,8 @@ pub fn upscale_video(
     let (decode_tx, decode_rx) = bounded::<Vec<u8>>(pool_depth);
     let (encode_tx, encode_rx) = bounded::<Vec<u8>>(pool_depth);
 
-    let (mut dec_child, dec_stdout) = spawn_decoder(&request.media.path)?;
-    let (mut enc_child, enc_stdin) = spawn_encoder(
+    let (mut dec_child, dec_stdout, dec_stderr_handle) = spawn_decoder(&request.media.path)?;
+    let (mut enc_child, enc_stdin, enc_stderr_handle) = spawn_encoder(
         request,
         caps,
         encoder,
@@ -170,6 +173,7 @@ pub fn upscale_video(
             skip_upscaler,
             tile_opt: request.advanced.tile_size,
             vram_tier: caps.vram_tier,
+            cancel: cancel.as_ref(),
             ai_out: &mut ai_out,
             out_pool_rx: &out_pool_rx,
             encode_tx: &encode_tx,
@@ -257,6 +261,7 @@ pub fn upscale_video(
                 request.advanced.tile_size,
                 caps.vram_tier,
                 &mut ai_outs[..n],
+                Some(cancel.as_ref()),
             );
 
             for buf in batch_in.drain(..) {
@@ -306,21 +311,28 @@ pub fn upscale_video(
         }
     }
 
+    // Drop all channel endpoints owned by the main thread BEFORE joining decoder/encoder
+    // threads so neither `in_pool_rx.recv()` nor `out_pool_tx.send()` can deadlock on exit.
     drop(encode_tx);
     drop(decode_rx);
+    drop(in_pool_tx);
+    drop(out_pool_rx);
 
     if cancel.load(Ordering::Relaxed) || inference_error.is_some() {
         let _ = dec_child.kill();
         let _ = enc_child.kill();
     }
 
-    let _dec_res = dec_handle.join();
+    let dec_res = dec_handle.join();
     let enc_res = enc_handle.join();
 
-    let dec_out = dec_child.wait_with_output();
-    let enc_out = enc_child.wait_with_output();
+    let dec_status = dec_child.wait();
+    let enc_status = enc_child.wait();
+    let dec_stderr = dec_stderr_handle.join().unwrap_or_default();
+    let enc_stderr = enc_stderr_handle.join().unwrap_or_default();
 
     if let Some(err) = inference_error {
+        let _ = std::fs::remove_file(&output_path);
         return Err(err);
     }
     if cancel.load(Ordering::Relaxed) {
@@ -329,21 +341,28 @@ pub fn upscale_video(
     }
 
     if let Ok(Err(e)) = enc_res {
+        let _ = std::fs::remove_file(&output_path);
+        return Err(e);
+    }
+    if let Ok(Err(e)) = dec_res
+        && processed_frames == 0
+    {
+        let _ = std::fs::remove_file(&output_path);
         return Err(e);
     }
 
-    if let Ok(out) = enc_out
-        && !out.status.success()
+    if let Ok(status) = enc_status
+        && !status.success()
     {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("FFmpeg encoder failed ({encoder}): {}", stderr.trim());
+        let _ = std::fs::remove_file(&output_path);
+        anyhow::bail!("FFmpeg encoder failed ({encoder}): {}", enc_stderr.trim());
     }
-    if let Ok(out) = dec_out
-        && !out.status.success()
+    if let Ok(status) = dec_status
+        && !status.success()
         && processed_frames == 0
     {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("FFmpeg decoder failed: {}", stderr.trim());
+        let _ = std::fs::remove_file(&output_path);
+        anyhow::bail!("FFmpeg decoder failed: {}", dec_stderr.trim());
     }
 
     let elapsed = start.elapsed().as_secs_f64();
@@ -352,7 +371,40 @@ pub fn upscale_video(
     Ok((output_path, elapsed, avg_fps))
 }
 
-fn spawn_decoder(input_path: &Path) -> Result<(Child, ChildStdout)> {
+/// Drains a child's stderr pipe asynchronously so a noisy FFmpeg stream can never fill the OS
+/// pipe buffer and deadlock stdout/stdin, keeping up to 64 KiB for error reporting.
+fn drain_stderr(stderr: Option<std::process::ChildStderr>) -> thread::JoinHandle<String> {
+    const MAX_CAPTURE: usize = 64 * 1024;
+    thread::spawn(move || {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if captured.len() < MAX_CAPTURE {
+                let take = (MAX_CAPTURE - captured.len()).min(n);
+                captured.extend_from_slice(&chunk[..take]);
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    })
+}
+
+fn is_mp4_copy_safe_audio(codec: Option<&str>) -> bool {
+    match codec {
+        None => true,
+        Some(c) => matches!(
+            c.to_ascii_lowercase().as_str(),
+            "aac" | "mp3" | "ac3" | "eac3" | "alac" | "opus"
+        ),
+    }
+}
+
+fn spawn_decoder(input_path: &Path) -> Result<(Child, ChildStdout, thread::JoinHandle<String>)> {
     let mut dec_child = silent_command("ffmpeg")
         .args([
             "-hide_banner",
@@ -382,8 +434,9 @@ fn spawn_decoder(input_path: &Path) -> Result<(Child, ChildStdout)> {
         .stdout
         .take()
         .context("Failed to capture FFmpeg decoder stdout")?;
+    let dec_stderr = drain_stderr(dec_child.stderr.take());
 
-    Ok((dec_child, dec_stdout))
+    Ok((dec_child, dec_stdout, dec_stderr))
 }
 
 fn spawn_encoder(
@@ -393,7 +446,7 @@ fn spawn_encoder(
     target_dims: (u32, u32),
     out_fps: f64,
     output_path: &Path,
-) -> Result<(Child, ChildStdin)> {
+) -> Result<(Child, ChildStdin, thread::JoinHandle<String>)> {
     let (target_w, target_h) = target_dims;
     let mut enc_cmd = silent_command("ffmpeg");
     let is_vaapi = encoder.ends_with("_vaapi");
@@ -419,7 +472,13 @@ fn spawn_encoder(
             enc_cmd
                 .arg("-i")
                 .arg(&request.media.path)
-                .args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+                .args(["-map", "0:v:0", "-map", "1:a?"]);
+            if is_mp4_copy_safe_audio(request.media.audio_codec.as_deref()) {
+                enc_cmd.args(["-c:a", "copy"]);
+            } else {
+                // Re-encode MP4-incompatible audio (e.g. Vorbis, PCM, FLAC, WMA) to AAC.
+                enc_cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
         }
         AudioMode::Mute => {
             enc_cmd.args(["-an"]);
@@ -447,8 +506,9 @@ fn spawn_encoder(
         .stdin
         .take()
         .context("Failed to capture FFmpeg encoder stdin")?;
+    let enc_stderr = drain_stderr(enc_child.stderr.take());
 
-    Ok((enc_child, enc_stdin))
+    Ok((enc_child, enc_stdin, enc_stderr))
 }
 
 struct FrameEmitter<'a> {
@@ -459,6 +519,7 @@ struct FrameEmitter<'a> {
     skip_upscaler: bool,
     tile_opt: TileSizeOption,
     vram_tier: VramTier,
+    cancel: &'a AtomicBool,
     ai_out: &'a mut Vec<u8>,
     out_pool_rx: &'a Receiver<Vec<u8>>,
     encode_tx: &'a Sender<Vec<u8>>,
@@ -467,7 +528,7 @@ struct FrameEmitter<'a> {
 impl FrameEmitter<'_> {
     fn emit(&mut self, frame_rgb: &[u8]) -> Result<()> {
         let Ok(mut out_buf) = self.out_pool_rx.recv() else {
-            return Ok(());
+            anyhow::bail!("Video encoder stopped unexpectedly");
         };
 
         if self.skip_upscaler {
@@ -491,6 +552,7 @@ impl FrameEmitter<'_> {
                 self.tile_opt,
                 self.vram_tier,
                 std::slice::from_mut(self.ai_out),
+                Some(self.cancel),
             )?;
             let ai_dims = (ai_w as u32, ai_h as u32);
             if ai_dims != self.target_dims {
@@ -506,7 +568,9 @@ impl FrameEmitter<'_> {
             }
         }
 
-        let _ = self.encode_tx.send(out_buf);
+        if self.encode_tx.send(out_buf).is_err() {
+            anyhow::bail!("Video encoder pipe closed unexpectedly");
+        }
         Ok(())
     }
 }

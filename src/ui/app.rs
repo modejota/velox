@@ -1,6 +1,7 @@
 use crate::config::{
-    AdvancedOptions, AppSettings, ImageFormat, MediaInfo, MediaKind, ModelSelection,
-    ProgressEvent, SystemCaps, TargetFps, TargetResolution, ThemeMode, UpscaleRequest, VideoCodec,
+    AdvancedOptions, AppSettings, CustomResolution, ImageFormat, MediaInfo, MediaKind,
+    ModelSelection, ProgressEvent, SavedWindowBounds, SystemCaps, TargetFps, TargetResolution,
+    ThemeMode, UpscaleRequest, VideoCodec,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::models::{discover_custom_models, install_custom_model};
@@ -9,8 +10,8 @@ use crate::pipeline::probe::{detect_system_caps, probe_media};
 use crate::ui::theme::{FONT_SANS, Palette, c};
 use crossbeam_channel::{TryRecvError, unbounded};
 use gpui::{
-    Context, ExternalPaths, FocusHandle, KeyDownEvent, PathPromptOptions, Render, Window, div,
-    prelude::*, px,
+    Context, ExternalPaths, FocusHandle, KeyDownEvent, PathPromptOptions, Render, ScrollHandle,
+    Subscription, Window, div, prelude::*, px,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub(super) enum JobState {
 
 pub struct VeloxApp {
     focus_handle: FocusHandle,
+    pub(super) scroll_handle: ScrollHandle,
+    _bounds_sub: Subscription,
     engine: Arc<UpscalerEngine>,
     rife: Arc<RifeInterpolator>,
     caps: SystemCaps,
@@ -50,16 +53,22 @@ pub struct VeloxApp {
     pub(super) queue: Vec<MediaInfo>,
     pub(super) custom_models: Vec<PathBuf>,
     pub(super) resolution: TargetResolution,
+    pub(super) custom_resolution: CustomResolution,
+    pub(super) custom_input_buf: String,
     pub(super) image_format: ImageFormat,
     pub(super) video_codec: VideoCodec,
     pub(super) target_fps: TargetFps,
     pub(super) model: ModelSelection,
     pub(super) advanced: AdvancedOptions,
+    window_bounds: Option<SavedWindowBounds>,
     pub(super) model_menu_open: bool,
     pub(super) model_info_open: bool,
     pub(super) advanced_open: bool,
     pub(super) compare_open: bool,
     pub(super) compare_split: f32,
+    pub(super) compare_zoom: f32,
+    pub(super) compare_pan: (f32, f32),
+    pub(super) compare_last_mouse: Option<(f32, f32)>,
     pub(super) job_state: JobState,
     cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -72,8 +81,37 @@ impl VeloxApp {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
+            let wb = window.window_bounds().get_bounds();
+            let x: f32 = wb.origin.x.into();
+            let y: f32 = wb.origin.y.into();
+            let width: f32 = wb.size.width.into();
+            let height: f32 = wb.size.height.into();
+            if width >= 420.0 && height >= 560.0 && x.is_finite() && y.is_finite() {
+                let changed = this.window_bounds.is_none_or(|prev| {
+                    (prev.x - x).abs() >= 1.0
+                        || (prev.y - y).abs() >= 1.0
+                        || (prev.width - width).abs() >= 1.0
+                        || (prev.height - height).abs() >= 1.0
+                });
+                if changed {
+                    this.window_bounds = Some(SavedWindowBounds {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                    this.persist_settings();
+                }
+            }
+        });
+
+        let custom_input_buf = saved.custom_resolution.clamped_value().to_string();
+
         Self {
             focus_handle,
+            scroll_handle: ScrollHandle::new(),
+            _bounds_sub: bounds_sub,
             engine: Arc::new(UpscalerEngine::new()),
             rife: Arc::new(RifeInterpolator::new()),
             caps,
@@ -81,18 +119,42 @@ impl VeloxApp {
             queue: Vec::new(),
             custom_models,
             resolution: saved.resolution,
+            custom_resolution: saved.custom_resolution,
+            custom_input_buf,
             image_format: saved.image_format,
             video_codec: saved.video_codec,
             target_fps: saved.target_fps,
             model: saved.model,
             advanced: saved.advanced,
+            window_bounds: saved.window_bounds,
             model_menu_open: false,
             model_info_open: false,
             advanced_open: false,
             compare_open: false,
             compare_split: 0.5,
+            compare_zoom: 1.0,
+            compare_pan: (0.0, 0.0),
+            compare_last_mouse: None,
             job_state: JobState::Idle,
             cancel_flag: None,
+        }
+    }
+
+    pub(super) fn active_provider_badge(&self) -> String {
+        if let Some((provider, fp32_fallback)) = self.engine.active_runtime_info() {
+            let short = if provider == "DirectML" { "DML" } else { provider };
+            if fp32_fallback {
+                format!("{short} · FP32")
+            } else {
+                short.to_string()
+            }
+        } else {
+            let expected = crate::engine::execution_provider_label(self.caps.nvidia_compute_cap);
+            if expected == "DirectML" {
+                "DML".to_string()
+            } else {
+                expected.to_string()
+            }
         }
     }
 
@@ -104,11 +166,13 @@ impl VeloxApp {
         let settings = AppSettings {
             theme: self.theme,
             resolution: self.resolution,
+            custom_resolution: self.custom_resolution,
             image_format: self.image_format,
             video_codec: self.video_codec,
             target_fps: self.target_fps,
             model: self.model.clone(),
             advanced: self.advanced.clone(),
+            window_bounds: self.window_bounds,
         };
         settings.save();
     }
@@ -128,6 +192,25 @@ impl VeloxApp {
     }
 
     pub(super) fn load_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.ingest_paths(paths, false, cx);
+    }
+
+    pub(super) fn append_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.ingest_paths(paths, true, cx);
+    }
+
+    pub(super) fn remove_queue_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.is_running() || idx >= self.queue.len() {
+            return;
+        }
+        self.queue.remove(idx);
+        if self.queue.is_empty() {
+            self.job_state = JobState::Idle;
+        }
+        cx.notify();
+    }
+
+    fn ingest_paths(&mut self, paths: &[PathBuf], append: bool, cx: &mut Context<Self>) {
         if self.is_running() || paths.is_empty() {
             return;
         }
@@ -184,6 +267,13 @@ impl VeloxApp {
             if let Some(e) = last_err {
                 self.job_state = JobState::Error(format!("{e}"));
             }
+        } else if append {
+            for item in loaded {
+                if !self.queue.iter().any(|existing| existing.path == item.path) {
+                    self.queue.push(item);
+                }
+            }
+            self.job_state = JobState::Idle;
         } else {
             self.queue = loaded;
             self.job_state = JobState::Idle;
@@ -192,6 +282,14 @@ impl VeloxApp {
     }
 
     pub(super) fn browse_files(&mut self, cx: &mut Context<Self>) {
+        self.browse_files_inner(false, cx);
+    }
+
+    pub(super) fn browse_more_files(&mut self, cx: &mut Context<Self>) {
+        self.browse_files_inner(true, cx);
+    }
+
+    fn browse_files_inner(&mut self, append: bool, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
         }
@@ -207,7 +305,11 @@ impl VeloxApp {
                 && !paths.is_empty()
             {
                 let _ = this.update(cx, |app, cx| {
-                    app.load_paths(&paths, cx);
+                    if append {
+                        app.append_paths(&paths, cx);
+                    } else {
+                        app.load_paths(&paths, cx);
+                    }
                 });
             }
         })
@@ -254,6 +356,34 @@ impl VeloxApp {
         }
     }
 
+    pub(super) fn set_custom_value(&mut self, value: u32, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let clamped = value.clamp(CustomResolution::MIN_PX, CustomResolution::MAX_PX);
+        self.custom_resolution.value = clamped;
+        self.custom_input_buf = clamped.to_string();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(super) fn select_custom_axis(
+        &mut self,
+        axis: crate::config::CustomAxis,
+        current_value: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_running() {
+            return;
+        }
+        let clamped = current_value.clamp(CustomResolution::MIN_PX, CustomResolution::MAX_PX);
+        self.custom_resolution.axis = axis;
+        self.custom_resolution.value = clamped;
+        self.custom_input_buf = clamped.to_string();
+        self.persist_settings();
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -261,6 +391,36 @@ impl VeloxApp {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        // Direct numeric typing when Custom resolution is active.
+        if !self.compare_open
+            && !self.is_running()
+            && !self.queue.is_empty()
+            && self.resolution == TargetResolution::Custom
+        {
+            if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
+                if self.custom_input_buf.len() >= 5 {
+                    self.custom_input_buf.clear();
+                }
+                self.custom_input_buf.push_str(key);
+                if let Ok(parsed) = self.custom_input_buf.parse::<u32>() {
+                    self.custom_resolution.value =
+                        parsed.clamp(CustomResolution::MIN_PX, CustomResolution::MAX_PX);
+                    self.persist_settings();
+                }
+                cx.notify();
+                return;
+            }
+            if key == "backspace" {
+                self.custom_input_buf.pop();
+                if let Ok(parsed) = self.custom_input_buf.parse::<u32>() {
+                    self.custom_resolution.value =
+                        parsed.clamp(CustomResolution::MIN_PX, CustomResolution::MAX_PX);
+                    self.persist_settings();
+                }
+                cx.notify();
+                return;
+            }
+        }
         match key {
             "escape" => {
                 if self.compare_open {
@@ -430,6 +590,7 @@ impl VeloxApp {
             .map(|media| UpscaleRequest {
                 media,
                 resolution: self.resolution,
+                custom_resolution: self.custom_resolution,
                 image_format: self.image_format,
                 video_codec: self.video_codec,
                 target_fps: self.target_fps,
@@ -487,6 +648,19 @@ impl VeloxApp {
 
                 if events.is_empty() {
                     if disconnected {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.is_running() {
+                                crate::debug_log!(
+                                    "ERROR",
+                                    "Worker channel disconnected without terminal event"
+                                );
+                                app.job_state = JobState::Error(
+                                    "Upscale worker terminated unexpectedly".into(),
+                                );
+                                app.cancel_flag = None;
+                                cx.notify();
+                            }
+                        });
                         break;
                     }
                     continue;
@@ -497,6 +671,15 @@ impl VeloxApp {
                     for ev in events.drain(..) {
                         done |= app.handle_progress_event(ev);
                     }
+                    if disconnected && !done && app.is_running() {
+                        crate::debug_log!(
+                            "ERROR",
+                            "Worker channel disconnected before completion"
+                        );
+                        app.job_state =
+                            JobState::Error("Upscale worker terminated unexpectedly".into());
+                        app.cancel_flag = None;
+                    }
                     cx.notify();
                 });
 
@@ -506,6 +689,18 @@ impl VeloxApp {
             }
         })
         .detach();
+    }
+
+    pub(super) fn clear_media(&mut self, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        self.queue.clear();
+        self.model_menu_open = false;
+        self.model_info_open = false;
+        self.compare_open = false;
+        self.job_state = JobState::Idle;
+        cx.notify();
     }
 
     pub(super) fn cancel_upscale(&mut self, cx: &mut Context<Self>) {
@@ -520,8 +715,9 @@ impl VeloxApp {
 }
 
 impl Render for VeloxApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let viewport_w: f32 = window.viewport_size().width.into();
         let primary_snapshot = self.primary_media().cloned();
         let compare_pair = if self.compare_open {
             if let JobState::Done {
@@ -539,8 +735,25 @@ impl Render for VeloxApp {
             None
         };
 
+        // Compute subtle scrollbar thumb metrics when the middle pane overflows.
+        let scroll_bounds = self.scroll_handle.bounds();
+        let view_h: f32 = scroll_bounds.size.height.into();
+        let max_scroll: f32 = self.scroll_handle.max_offset().height.into();
+        let scroll_y: f32 = (-self.scroll_handle.offset().y).into();
+        let thumb_metrics = if max_scroll > 2.0 && view_h > 40.0 {
+            let content_h = view_h + max_scroll;
+            let thumb_h = ((view_h / content_h) * view_h).clamp(28.0, view_h - 12.0);
+            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_top = frac * (view_h - thumb_h - 8.0) + 4.0;
+            Some((thumb_top, thumb_h))
+        } else {
+            None
+        };
+
+        // Keep `.track_focus` on the body below the titlebar: GPUI's focus handler calls
+        // `window.prevent_default()` on MouseDown, which on Windows swallows `WM_NCLBUTTONDOWN`
+        // for `HTCAPTION` (`WindowControlArea::Drag`) and blocks native window dragging.
         div()
-            .track_focus(&self.focus_handle)
             .size_full()
             .bg(c(p.paper_bg))
             .text_color(c(p.ink))
@@ -550,30 +763,82 @@ impl Render for VeloxApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.load_paths(paths.paths(), cx);
             }))
             .child(self.render_titlebar(p, cx))
-            .child(if let Some((before, after)) = compare_pair {
-                self.render_compare_overlay(p, &before, &after, cx)
-                    .into_any_element()
-            } else {
+            .child(
                 div()
+                    .track_focus(&self.focus_handle)
                     .flex_1()
+                    .min_h_0()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .pt(px(4.0))
-                    .px(px(24.0))
-                    .pb(px(20.0))
-                    .child(self.render_drop_zone(p, cx))
-                    .when_some(primary_snapshot, |d, media| {
-                        d.child(self.render_controls(p, &media, cx))
-                    })
-                    .child(div().flex_1().min_h(px(8.0)))
-                    .child(self.render_footer(p, cx))
-                    .into_any_element()
-            })
+                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .child(if let Some((before, after)) = compare_pair {
+                        self.render_compare_overlay(p, &before, &after, viewport_w, cx)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("main-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_h_full()
+                                                    .pt(px(4.0))
+                                                    .px(px(24.0))
+                                                    .pb(px(12.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(self.render_drop_zone(p, cx))
+                                                    .when_some(primary_snapshot, |d, media| {
+                                                        d.child(self.render_controls(p, &media, cx))
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(thumb_metrics, |d, (top, height)| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .right(px(4.0))
+                                                .top(px(top))
+                                                .w(px(3.0))
+                                                .h(px(height))
+                                                .rounded(px(2.0))
+                                                .bg(c(p.tick_inactive)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(24.0))
+                                    .pt(px(10.0))
+                                    .pb(px(20.0))
+                                    .border_t_1()
+                                    .border_color(c(p.hairline))
+                                    .child(self.render_footer(p, cx)),
+                            )
+                            .into_any_element()
+                    }),
+            )
     }
 }

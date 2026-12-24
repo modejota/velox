@@ -7,7 +7,8 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -76,22 +77,62 @@ pub fn upscale_image(
     }
 
     let _ = progress_tx.send(ProgressEvent::Status("Decoding image...".into()));
-    let dyn_img = image::open(&request.media.path)
-        .with_context(|| format!("Failed to open image {}", request.media.path.display()))?;
+    let dyn_img = open_upright(&request.media.path)?;
 
     let src_w = dyn_img.width();
     let src_h = dyn_img.height();
-    let (target_w, target_h) = request.resolution.compute_dims(src_w, src_h, false);
+    let (target_w, target_h) =
+        request
+            .resolution
+            .compute_dims(src_w, src_h, false, request.custom_resolution);
+
+    // Fail before the GPU work, not at encode time.
+    let max_side = match request.image_format {
+        ImageFormat::WebP => 16_383,
+        ImageFormat::Jpeg => 65_535,
+        ImageFormat::Png => u32::MAX,
+    };
+    if target_w.max(target_h) > max_side {
+        bail!(
+            "{} cannot exceed {max_side} px per side (requested {target_w}×{target_h}). Choose PNG or a smaller scale.",
+            request.image_format.label()
+        );
+    }
 
     let has_alpha = dyn_img.color().has_alpha() && request.image_format != ImageFormat::Jpeg;
     let (rgb_bytes, alpha_channel) = if has_alpha {
-        let rgba = dyn_img.to_rgba8();
+        let rgba = dyn_img.to_rgba8().into_raw();
         let pixels = (src_w as usize) * (src_h as usize);
-        let mut rgb = Vec::with_capacity(pixels * 3);
-        let mut alpha = Vec::with_capacity(pixels);
-        for px in rgba.pixels() {
-            rgb.extend_from_slice(&px.0[..3]);
-            alpha.push(px.0[3]);
+        let mut rgb = vec![0u8; pixels * 3];
+        let mut alpha = vec![0u8; pixels];
+        rgb.par_chunks_exact_mut(3 * 1024)
+            .zip(alpha.par_chunks_exact_mut(1024))
+            .zip(rgba.par_chunks_exact(4 * 1024))
+            .for_each(|((rgb_chunk, a_chunk), rgba_chunk)| {
+                for ((dst_rgb, dst_a), &[r, g, b, a]) in rgb_chunk
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(a_chunk.iter_mut())
+                    .zip(rgba_chunk.as_chunks::<4>().0.iter())
+                {
+                    *dst_rgb = [r, g, b];
+                    *dst_a = a;
+                }
+            });
+        let rem = pixels % 1024;
+        if rem > 0 {
+            let base = pixels - rem;
+            for ((dst_rgb, dst_a), &[r, g, b, a]) in rgb[base * 3..]
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(&mut alpha[base..])
+                .zip(rgba[base * 4..].as_chunks::<4>().0.iter())
+            {
+                *dst_rgb = [r, g, b];
+                *dst_a = a;
+            }
         }
         (rgb, Some(alpha))
     } else {
@@ -109,12 +150,27 @@ pub fn upscale_image(
         "AI upscaling on GPU ({src_w}×{src_h} → {target_w}×{target_h})..."
     )));
 
+    let mut on_tile = |done: usize, total: usize| {
+        if total > 0 {
+            let tile_frac = done as f32 / total as f32;
+            let _ = progress_tx.send(ProgressEvent::Progress {
+                fraction: 0.25 + tile_frac * 0.53,
+                current_frame: done as u64,
+                total_frames: total as u64,
+                fps: 0.0,
+                elapsed_secs: start.elapsed().as_secs_f64(),
+            });
+        }
+    };
+
     let (ai_rgb, ai_w, ai_h) = engine.upscale_image_rgb(
         &rgb_bytes,
         src_w as usize,
         src_h as usize,
         request.advanced.tile_size,
         caps.vram_tier,
+        Some(cancel),
+        Some(&mut on_tile),
     )?;
 
     if cancel.load(Ordering::Relaxed) {
@@ -153,10 +209,33 @@ pub fn upscale_image(
         let resized_alpha =
             resize_simd(&alpha, src_w, src_h, target_w, target_h, PixelType::U8)?;
         let pixels = (target_w as usize) * (target_h as usize);
-        let mut rgba = Vec::with_capacity(pixels * 4);
-        for (rgb, &a) in final_rgb.as_chunks::<3>().0.iter().zip(resized_alpha.iter()) {
-            rgba.extend_from_slice(rgb);
-            rgba.push(a);
+        let mut rgba = vec![0u8; pixels * 4];
+        rgba.par_chunks_exact_mut(4 * 1024)
+            .zip(final_rgb.par_chunks_exact(3 * 1024))
+            .zip(resized_alpha.par_chunks_exact(1024))
+            .for_each(|((rgba_chunk, rgb_chunk), a_chunk)| {
+                for ((dst_px, &[r, g, b]), &a) in rgba_chunk
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(rgb_chunk.as_chunks::<3>().0.iter())
+                    .zip(a_chunk.iter())
+                {
+                    *dst_px = [r, g, b, a];
+                }
+            });
+        let rem = pixels % 1024;
+        if rem > 0 {
+            let base = pixels - rem;
+            for ((dst_px, &[r, g, b]), &a) in rgba[base * 4..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(final_rgb[base * 3..].as_chunks::<3>().0.iter())
+                .zip(&resized_alpha[base..])
+            {
+                *dst_px = [r, g, b, a];
+            }
         }
         save_image(
             &output_path,
@@ -183,7 +262,40 @@ pub fn upscale_image(
     Ok((output_path, elapsed, None))
 }
 
+/// Decodes an image of any size and applies its EXIF orientation (phone photos are often stored
+/// sideways).
+fn open_upright(path: &Path) -> Result<DynamicImage> {
+    let context = || format!("Failed to open image {}", path.display());
+    let mut reader = ImageReader::open(path)
+        .with_context(context)?
+        .with_guessed_format()
+        .with_context(context)?;
+    reader.no_limits();
+    let mut decoder = reader.into_decoder().with_context(context)?;
+    let orientation = decoder.orientation().with_context(context)?;
+    let mut image = DynamicImage::from_decoder(decoder).with_context(context)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// Writes the output file, removing it again if encoding fails so no broken file is left behind.
 fn save_image(
+    path: &Path,
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    color: ColorType,
+    format: ImageFormat,
+    quality: QualityPreset,
+) -> Result<()> {
+    let result = encode_image(path, pixels, w, h, color, format, quality);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn encode_image(
     path: &Path,
     pixels: &[u8],
     w: u32,

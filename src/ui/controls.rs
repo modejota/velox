@@ -1,6 +1,6 @@
 use crate::config::{
-    ImageFormat, MediaInfo, MediaKind, ModelPreset, ModelSelection, ResourceIntensity, TargetFps,
-    TargetResolution, VideoCodec,
+    CustomAxis, ImageFormat, MediaInfo, MediaKind, ModelPreset, ModelSelection, ResourceIntensity,
+    TargetFps, TargetResolution, VideoCodec,
 };
 use crate::models::{discover_custom_models, is_model_cached};
 use crate::ui::app::VeloxApp;
@@ -39,9 +39,12 @@ impl VeloxApp {
         is_running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (out_w, out_h) = self
-            .resolution
-            .compute_dims(media.width, media.height, is_video);
+        let (out_w, out_h) = self.resolution.compute_dims(
+            media.width,
+            media.height,
+            is_video,
+            self.custom_resolution,
+        );
 
         let scale_idx = TargetResolution::ALL
             .iter()
@@ -50,13 +53,18 @@ impl VeloxApp {
         let can_step_down = !is_running && scale_idx > 0;
         let can_step_up = !is_running && scale_idx + 1 < TargetResolution::ALL.len();
 
-        let dial_text = self.resolution.label().to_ascii_uppercase();
+        let dial_text = if self.resolution == TargetResolution::Custom {
+            format!("{out_w}×{out_h}")
+        } else {
+            self.resolution.label().to_ascii_uppercase()
+        };
         let dial_font_size = match self.resolution {
             TargetResolution::Scale1x
             | TargetResolution::Scale2x
             | TargetResolution::Scale4x
             | TargetResolution::P4K => 72.0,
             TargetResolution::P1080 | TargetResolution::P1440 => 50.0,
+            TargetResolution::Custom => 34.0,
         };
 
         div()
@@ -135,6 +143,157 @@ impl VeloxApp {
                             .child(label)
                     })),
             )
+            .when(self.resolution == TargetResolution::Custom, |d| {
+                let w_active = self.custom_resolution.axis == CustomAxis::Width;
+                let h_active = !w_active;
+                let active_val = if w_active { out_w } else { out_h };
+                let w_display = if w_active {
+                    if self.custom_input_buf.is_empty() {
+                        "—".to_string()
+                    } else {
+                        self.custom_input_buf.clone()
+                    }
+                } else {
+                    out_w.to_string()
+                };
+                let h_display = if h_active {
+                    if self.custom_input_buf.is_empty() {
+                        "—".to_string()
+                    } else {
+                        self.custom_input_buf.clone()
+                    }
+                } else {
+                    out_h.to_string()
+                };
+
+                let dim_box = |id: &'static str,
+                               axis_tag: &'static str,
+                               val_text: String,
+                               active: bool| {
+                    div()
+                        .id(id)
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(if active { c(p.ink) } else { c(p.hairline) })
+                        .bg(c(p.paper_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!is_running, |b| {
+                            b.cursor_pointer().hover(move |s| s.border_color(c(p.ink)))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if active { c(p.ink) } else { c(p.muted) })
+                                .child(axis_tag),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if active { c(p.ink) } else { c(p.muted) })
+                                .child(val_text),
+                        )
+                };
+
+                d.child(
+                    div()
+                        .mt(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(c(p.surface_bg))
+                        .border_1()
+                        .border_color(c(p.hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .font_family(FONT_MONO)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    dim_box("custom-w-box", "W", w_display, w_active).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.select_custom_axis(CustomAxis::Width, out_w, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(c(p.muted)).child("×"))
+                                .child(
+                                    dim_box("custom-h-box", "H", h_display, h_active).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.select_custom_axis(CustomAxis::Height, out_h, cx);
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("custom-dim-dec")
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(c(p.hairline))
+                                        .bg(c(p.paper_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .text_color(c(p.ink))
+                                        .when(!is_running, |b| {
+                                            b.cursor_pointer()
+                                                .hover(move |s| s.border_color(c(p.ink)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_custom_value(
+                                                        active_val.saturating_sub(64),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("custom-dim-inc")
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(c(p.hairline))
+                                        .bg(c(p.paper_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .text_color(c(p.ink))
+                                        .when(!is_running, |b| {
+                                            b.cursor_pointer()
+                                                .hover(move |s| s.border_color(c(p.ink)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_custom_value(
+                                                        active_val.saturating_add(64),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child("+"),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn render_step_button(

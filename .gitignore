@@ -9,10 +9,12 @@
 *.onnx
 *.onnx.part
 
-# IDE / OS metadata
+# IDE / OS / agent metadata
 .vscode/
 .idea/
+.serena/
 *.swp
+*.log
 .DS_Store
 Thumbs.db
 Desktop.ini

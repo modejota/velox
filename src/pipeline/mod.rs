@@ -58,8 +58,10 @@ pub fn run_upscale_batch(
             }
             Err(err) => {
                 if cancel.load(Ordering::Relaxed) {
+                    crate::debug_log!("INFO", "Upscale job cancelled");
                     let _ = progress_tx.send(ProgressEvent::Cancelled);
                 } else {
+                    crate::debug_log!("ERROR", "Upscale job failed: {err:#}");
                     let _ = progress_tx.send(ProgressEvent::Failed(format!("{err:#}")));
                 }
                 return;

@@ -1,5 +1,7 @@
 use crate::ui::app::VeloxApp;
 use crate::ui::theme::{FONT_MONO, FONT_SANS, Palette, c};
+#[cfg(not(target_os = "windows"))]
+use gpui::MouseButton;
 use gpui::{Context, Div, FontWeight, Stateful, WindowControlArea, div, prelude::*, px};
 
 fn window_control_btn(p: Palette, id: &'static str) -> Stateful<Div> {
@@ -18,6 +20,27 @@ fn window_control_btn(p: Palette, id: &'static str) -> Stateful<Div> {
 
 impl VeloxApp {
     pub(super) fn render_titlebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let drag_area = div()
+            .id("titlebar-drag-area")
+            .flex_1()
+            .h_full()
+            .pl(px(24.0))
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .font_family(FONT_MONO)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c(p.ink))
+            .child("V E L O X");
+
+        #[cfg(not(target_os = "windows"))]
+        let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        });
+
+        let provider_badge = self.active_provider_badge();
+
         div()
             .h(px(44.0))
             .w_full()
@@ -25,26 +48,28 @@ impl VeloxApp {
             .flex()
             .items_center()
             .justify_between()
-            .pl(px(24.0))
             .pr(px(8.0))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(p.ink))
-                    .child("V E L O X"),
-            )
+            .child(drag_area)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(c(p.surface_bg))
+                            .border_1()
+                            .border_color(c(p.hairline))
+                            .flex()
+                            .items_center()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .text_color(c(p.muted))
+                            .child(provider_badge),
+                    )
                     .child(
                         div()
                             .id("theme-toggle-btn")

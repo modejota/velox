@@ -76,6 +76,7 @@ pub fn discover_custom_models() -> Vec<PathBuf> {
             continue;
         };
         let is_builtin = fname == RIFE_MODEL_FILENAME
+            || fname.ends_with("_fp32_cache.onnx")
             || ModelPreset::ALL.iter().any(|p| p.filename() == fname);
         if !is_builtin && fs::metadata(&path).is_ok_and(|m| m.len() > MIN_VALID_MODEL_BYTES) {
             custom.push(path);

@@ -3,20 +3,22 @@
 
 mod config;
 mod engine;
+mod logging;
 mod models;
 mod pipeline;
 mod ui;
 
 use crate::config::{
-    AdvancedOptions, ImageFormat, ModelPreset, ModelSelection, ProgressEvent, TargetFps,
-    TargetResolution, UpscaleRequest, VideoCodec,
+    AdvancedOptions, AppSettings, CustomAxis, CustomResolution, ImageFormat, ModelPreset,
+    ModelSelection, ProgressEvent, TargetFps, TargetResolution, UpscaleRequest, VideoCodec,
 };
 use crate::engine::{RifeInterpolator, UpscalerEngine};
 use crate::pipeline::probe::{detect_system_caps, probe_media};
 use crate::ui::VeloxApp;
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Application, Bounds, Point, Size, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
 use mimalloc::MiMalloc;
 use std::io::Write;
@@ -30,6 +32,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 fn main() {
+    logging::init();
     let args: Vec<String> = std::env::args().collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--upscale")
@@ -43,7 +46,24 @@ fn main() {
     }
 
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(420.0), px(740.0)), cx);
+        let saved = AppSettings::load();
+        let bounds = saved
+            .window_bounds
+            .filter(|b| {
+                b.x.is_finite()
+                    && b.y.is_finite()
+                    && b.width.is_finite()
+                    && b.height.is_finite()
+                    && b.width >= 420.0
+                    && b.height >= 560.0
+                    && b.width <= 3840.0
+                    && b.height <= 2160.0
+            })
+            .map(|b| Bounds {
+                origin: Point::new(px(b.x), px(b.y)),
+                size: Size::new(px(b.width), px(b.height)),
+            })
+            .unwrap_or_else(|| Bounds::centered(None, size(px(420.0), px(740.0)), cx));
         if let Err(err) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -52,7 +72,8 @@ fn main() {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                is_resizable: false,
+                is_resizable: true,
+                window_min_size: Some(size(px(420.0), px(560.0))),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| VeloxApp::new(window, cx)),
@@ -75,13 +96,28 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
     );
 
     let media = probe_media(input)?;
-    let resolution = match arg_val(args, "--res").as_deref() {
-        Some("1x") => TargetResolution::Scale1x,
-        Some("2x") => TargetResolution::Scale2x,
-        Some("1080p") => TargetResolution::P1080,
-        Some("1440p") => TargetResolution::P1440,
-        Some("4k") => TargetResolution::P4K,
-        _ => TargetResolution::Scale4x,
+    let mut custom_resolution = CustomResolution::default();
+    let resolution = if let Some(w) = arg_val(args, "--width").and_then(|s| s.parse::<u32>().ok()) {
+        custom_resolution = CustomResolution {
+            axis: CustomAxis::Width,
+            value: w,
+        };
+        TargetResolution::Custom
+    } else if let Some(h) = arg_val(args, "--height").and_then(|s| s.parse::<u32>().ok()) {
+        custom_resolution = CustomResolution {
+            axis: CustomAxis::Height,
+            value: h,
+        };
+        TargetResolution::Custom
+    } else {
+        match arg_val(args, "--res").as_deref() {
+            Some("1x") => TargetResolution::Scale1x,
+            Some("2x") => TargetResolution::Scale2x,
+            Some("1080p") => TargetResolution::P1080,
+            Some("1440p") => TargetResolution::P1440,
+            Some("4k") => TargetResolution::P4K,
+            _ => TargetResolution::Scale4x,
+        }
     };
     let image_format = match arg_val(args, "--fmt").as_deref() {
         Some("webp") => ImageFormat::WebP,
@@ -114,6 +150,7 @@ fn run_cli(input: &Path, args: &[String]) -> Result<()> {
     let request = UpscaleRequest {
         media,
         resolution,
+        custom_resolution,
         image_format,
         video_codec,
         target_fps,

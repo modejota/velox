@@ -21,6 +21,37 @@ impl MediaKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CustomAxis {
+    Width,
+    #[default]
+    Height,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomResolution {
+    pub axis: CustomAxis,
+    pub value: u32,
+}
+
+impl Default for CustomResolution {
+    fn default() -> Self {
+        Self {
+            axis: CustomAxis::Height,
+            value: 2160,
+        }
+    }
+}
+
+impl CustomResolution {
+    pub const MIN_PX: u32 = 64;
+    pub const MAX_PX: u32 = 32_768;
+
+    pub fn clamped_value(self) -> u32 {
+        self.value.clamp(Self::MIN_PX, Self::MAX_PX)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetResolution {
     Scale1x,
@@ -29,16 +60,18 @@ pub enum TargetResolution {
     P1080,
     P1440,
     P4K,
+    Custom,
 }
 
 impl TargetResolution {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Scale1x,
         Self::Scale2x,
         Self::Scale4x,
         Self::P1080,
         Self::P1440,
         Self::P4K,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,23 +82,31 @@ impl TargetResolution {
             Self::P1080 => "1080p",
             Self::P1440 => "1440p",
             Self::P4K => "4K",
+            Self::Custom => "Custom",
         }
     }
 
-    pub fn file_suffix(self) -> &'static str {
+    pub fn file_suffix(self, out_w: u32, out_h: u32) -> Cow<'static, str> {
         match self {
-            Self::Scale1x => "1x",
-            Self::Scale2x => "2x",
-            Self::Scale4x => "4x",
-            Self::P1080 => "1080p",
-            Self::P1440 => "1440p",
-            Self::P4K => "4K",
+            Self::Scale1x => Cow::Borrowed("1x"),
+            Self::Scale2x => Cow::Borrowed("2x"),
+            Self::Scale4x => Cow::Borrowed("4x"),
+            Self::P1080 => Cow::Borrowed("1080p"),
+            Self::P1440 => Cow::Borrowed("1440p"),
+            Self::P4K => Cow::Borrowed("4K"),
+            Self::Custom => Cow::Owned(format!("{out_w}x{out_h}")),
         }
     }
 
     /// Computes exact output dimensions preserving aspect ratio.
     /// For video, ensures both width and height are even (required by YUV420p/NVENC).
-    pub fn compute_dims(self, src_w: u32, src_h: u32, is_video: bool) -> (u32, u32) {
+    pub fn compute_dims(
+        self,
+        src_w: u32,
+        src_h: u32,
+        is_video: bool,
+        custom: CustomResolution,
+    ) -> (u32, u32) {
         let (mut w, mut h) = match self {
             Self::Scale1x => (src_w, src_h),
             Self::Scale2x => (src_w.saturating_mul(2), src_h.saturating_mul(2)),
@@ -73,12 +114,30 @@ impl TargetResolution {
             Self::P1080 => fit_short_side(src_w, src_h, 1080),
             Self::P1440 => fit_short_side(src_w, src_h, 1440),
             Self::P4K => fit_short_side(src_w, src_h, 2160),
+            Self::Custom => fit_custom_axis(src_w, src_h, custom),
         };
         if is_video {
             w = w.next_multiple_of(2);
             h = h.next_multiple_of(2);
         }
         (w.max(2), h.max(2))
+    }
+}
+
+fn fit_custom_axis(src_w: u32, src_h: u32, custom: CustomResolution) -> (u32, u32) {
+    let val = custom.clamped_value();
+    if src_w == 0 || src_h == 0 {
+        return (val, val);
+    }
+    match custom.axis {
+        CustomAxis::Width => {
+            let scale = f64::from(val) / f64::from(src_w);
+            (val, (f64::from(src_h) * scale).round() as u32)
+        }
+        CustomAxis::Height => {
+            let scale = f64::from(val) / f64::from(src_h);
+            ((f64::from(src_w) * scale).round() as u32, val)
+        }
     }
 }
 
@@ -336,9 +395,25 @@ impl ModelPreset {
         }
     }
 
+    /// Short filename-safe slug used in non-destructive output filenames.
+    pub fn file_slug(self) -> &'static str {
+        match self {
+            Self::FastV3 => "turbo",
+            Self::UltraSharpV2 => "ultrasharp",
+            Self::NomosDat => "dat",
+            Self::NomosHatL => "hat",
+            Self::UltraX4 => "realesrgan",
+            Self::AnimeX4 => "anime",
+            Self::ScuNetDenoise => "denoise",
+        }
+    }
+
     /// Heavier Transformer models need smaller tiles in FP32 to avoid VRAM spikes.
     pub fn is_heavy_transformer(self) -> bool {
-        matches!(self, Self::NomosDat | Self::NomosHatL | Self::ScuNetDenoise)
+        matches!(
+            self,
+            Self::UltraSharpV2 | Self::NomosDat | Self::NomosHatL | Self::ScuNetDenoise
+        )
     }
 }
 
@@ -384,7 +459,7 @@ impl QualityPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::High => "HIGH",
-            Self::Balanced => "BAL",
+            Self::Balanced => "BALANCED",
             Self::Compact => "SMALL",
         }
     }
@@ -517,6 +592,29 @@ impl ModelSelection {
         }
     }
 
+    pub fn file_slug(&self) -> String {
+        match self {
+            Self::Preset(p) => p.file_slug().to_string(),
+            Self::Custom(path) => {
+                let raw = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom");
+                let slug: String = raw
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                    .take(24)
+                    .collect();
+                let trimmed = slug.trim_matches('_');
+                if trimmed.is_empty() {
+                    "custom".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+        }
+    }
+
     pub fn is_heavy_transformer(&self) -> bool {
         match self {
             Self::Preset(p) => p.is_heavy_transformer(),
@@ -543,17 +641,29 @@ pub fn infer_scale_from_filename(path: &Path) -> usize {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub theme: ThemeMode,
     pub resolution: TargetResolution,
+    #[serde(default)]
+    pub custom_resolution: CustomResolution,
     pub image_format: ImageFormat,
     pub video_codec: VideoCodec,
     pub target_fps: TargetFps,
     #[serde(default)]
     pub model: ModelSelection,
     pub advanced: AdvancedOptions,
+    #[serde(default)]
+    pub window_bounds: Option<SavedWindowBounds>,
 }
 
 impl Default for AppSettings {
@@ -561,11 +671,13 @@ impl Default for AppSettings {
         Self {
             theme: ThemeMode::Paper,
             resolution: TargetResolution::Scale4x,
+            custom_resolution: CustomResolution::default(),
             image_format: ImageFormat::Png,
             video_codec: VideoCodec::H265,
             target_fps: TargetFps::Original,
             model: ModelSelection::default(),
             advanced: AdvancedOptions::default(),
+            window_bounds: None,
         }
     }
 }
@@ -604,6 +716,7 @@ pub struct MediaInfo {
     pub fps: Option<f64>,
     pub frame_count: Option<u64>,
     pub duration_secs: Option<f64>,
+    pub audio_codec: Option<String>,
 }
 
 impl MediaInfo {
@@ -619,6 +732,7 @@ impl MediaInfo {
 pub struct UpscaleRequest {
     pub media: MediaInfo,
     pub resolution: TargetResolution,
+    pub custom_resolution: CustomResolution,
     pub image_format: ImageFormat,
     pub video_codec: VideoCodec,
     pub target_fps: TargetFps,
@@ -627,6 +741,8 @@ pub struct UpscaleRequest {
 }
 
 impl UpscaleRequest {
+    /// Returns a non-destructive output path that includes the model slug and auto-increments
+    /// (`_2`, `_3`, ...) if a file with the same name already exists.
     pub fn output_path(&self) -> PathBuf {
         let stem = self
             .media
@@ -638,8 +754,16 @@ impl UpscaleRequest {
             MediaKind::Image => self.image_format.ext(),
             MediaKind::Video => self.video_codec.ext(),
         };
-        let suffix = self.resolution.file_suffix();
-        let fps_tag = if self.media.kind == MediaKind::Video {
+        let is_video = self.media.kind == MediaKind::Video;
+        let (out_w, out_h) = self.resolution.compute_dims(
+            self.media.width,
+            self.media.height,
+            is_video,
+            self.custom_resolution,
+        );
+        let suffix = self.resolution.file_suffix(out_w, out_h);
+        let model_slug = self.model.file_slug();
+        let fps_tag = if is_video {
             match self.target_fps {
                 TargetFps::Original => "",
                 TargetFps::Fps60 => "_60fps",
@@ -654,8 +778,23 @@ impl UpscaleRequest {
             .as_deref()
             .or_else(|| self.media.path.parent())
             .unwrap_or_else(|| Path::new("."));
-        parent.join(format!("{stem}_velox_{suffix}{fps_tag}.{ext}"))
+        let base_stem = format!("{stem}_velox_{model_slug}_{suffix}{fps_tag}");
+        unique_output_path(parent, &base_stem, ext)
     }
+}
+
+fn unique_output_path(parent: &Path, base_stem: &str, ext: &str) -> PathBuf {
+    let first = parent.join(format!("{base_stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000u32 {
+        let candidate = parent.join(format!("{base_stem}_{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,26 +935,47 @@ mod tests {
 
     #[test]
     fn compute_dims_scales_and_presets() {
-        assert_eq!(TargetResolution::Scale1x.compute_dims(640, 360, false), (640, 360));
-        assert_eq!(TargetResolution::Scale2x.compute_dims(480, 270, false), (960, 540));
-        assert_eq!(TargetResolution::Scale4x.compute_dims(480, 270, false), (1920, 1080));
-        assert_eq!(TargetResolution::P1080.compute_dims(640, 360, true), (1920, 1080));
-        assert_eq!(TargetResolution::P1440.compute_dims(640, 360, true), (2560, 1440));
-        assert_eq!(TargetResolution::P4K.compute_dims(640, 360, true), (3840, 2160));
+        let custom = CustomResolution::default();
+        assert_eq!(TargetResolution::Scale1x.compute_dims(640, 360, false, custom), (640, 360));
+        assert_eq!(TargetResolution::Scale2x.compute_dims(480, 270, false, custom), (960, 540));
+        assert_eq!(TargetResolution::Scale4x.compute_dims(480, 270, false, custom), (1920, 1080));
+        assert_eq!(TargetResolution::P1080.compute_dims(640, 360, true, custom), (1920, 1080));
+        assert_eq!(TargetResolution::P1440.compute_dims(640, 360, true, custom), (2560, 1440));
+        assert_eq!(TargetResolution::P4K.compute_dims(640, 360, true, custom), (3840, 2160));
+        assert_eq!(
+            TargetResolution::Custom.compute_dims(
+                640,
+                360,
+                false,
+                CustomResolution { axis: CustomAxis::Width, value: 1600 }
+            ),
+            (1600, 900)
+        );
+        assert_eq!(
+            TargetResolution::Custom.compute_dims(
+                640,
+                360,
+                true,
+                CustomResolution { axis: CustomAxis::Height, value: 721 }
+            ),
+            (1282, 722)
+        );
     }
 
     #[test]
     fn compute_dims_portrait_and_video_even_alignment() {
-        let (w, h) = TargetResolution::P1080.compute_dims(361, 641, true);
+        let custom = CustomResolution::default();
+        let (w, h) = TargetResolution::P1080.compute_dims(361, 641, true, custom);
         assert_eq!(w, 1080);
         assert_eq!(h % 2, 0);
-        assert_eq!(TargetResolution::Scale2x.compute_dims(3, 5, true), (6, 10));
+        assert_eq!(TargetResolution::Scale2x.compute_dims(3, 5, true, custom), (6, 10));
     }
 
     #[test]
     fn compute_dims_handles_zero_and_tiny_inputs() {
-        assert_eq!(TargetResolution::P1080.compute_dims(0, 0, true), (1080, 1080));
-        assert_eq!(TargetResolution::Scale2x.compute_dims(0, 0, false), (2, 2));
+        let custom = CustomResolution::default();
+        assert_eq!(TargetResolution::P1080.compute_dims(0, 0, true, custom), (1080, 1080));
+        assert_eq!(TargetResolution::Scale2x.compute_dims(0, 0, false, custom), (2, 2));
     }
 
     #[test]
@@ -852,8 +1012,10 @@ mod tests {
                 fps: Some(24.0),
                 frame_count: Some(48),
                 duration_secs: Some(2.0),
+                audio_codec: Some("aac".into()),
             },
             resolution: TargetResolution::Scale4x,
+            custom_resolution: CustomResolution::default(),
             image_format: ImageFormat::Png,
             video_codec: VideoCodec::H265,
             target_fps: TargetFps::Fps60,
@@ -863,7 +1025,7 @@ mod tests {
                 ..AdvancedOptions::default()
             },
         };
-        assert_eq!(req.output_path(), PathBuf::from("C:/out/clip_velox_4x_60fps.mp4"));
+        assert_eq!(req.output_path(), PathBuf::from("C:/out/clip_velox_turbo_4x_60fps.mp4"));
     }
 
     #[test]

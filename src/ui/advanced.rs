@@ -45,6 +45,9 @@ impl VeloxApp {
                         this.advanced_open = !this.advanced_open;
                         this.model_menu_open = false;
                         this.model_info_open = false;
+                        if this.advanced_open {
+                            this.scroll_handle.scroll_to_bottom();
+                        }
                         cx.notify();
                     }))
                     .child("ADVANCED")

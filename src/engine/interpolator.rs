@@ -2,7 +2,7 @@ use crate::config::ProgressEvent;
 use crate::engine::lock_mutex;
 use crate::engine::tensor::u8_to_f32_lut;
 use crate::models::ensure_rife_model;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use crossbeam_channel::Sender;
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -67,7 +67,8 @@ impl RifeInterpolator {
         }
 
         let env = crate::engine::shared_ort_env()?;
-        let session = crate::engine::create_ort_session(&env, &path, nvidia_compute_cap)?;
+        let (session, _provider) =
+            crate::engine::create_ort_session(&env, &path, nvidia_compute_cap, None)?;
 
         let input_name = session
             .inputs()
@@ -102,8 +103,18 @@ impl RifeInterpolator {
         timestep: f32,
         dst_rgb: &mut Vec<u8>,
     ) -> Result<()> {
-        let frame_bytes = w * h * 3;
+        let frame_bytes = w
+            .checked_mul(h)
+            .and_then(|p| p.checked_mul(3))
+            .context("RIFE frame dimensions overflow")?;
         dst_rgb.resize(frame_bytes, 0);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        ensure!(
+            frame0.len() >= frame_bytes && frame1.len() >= frame_bytes,
+            "RIFE input frame buffer too small (expected {frame_bytes} bytes)"
+        );
 
         if timestep <= 1e-4 {
             dst_rgb.copy_from_slice(&frame0[..frame_bytes]);
@@ -121,40 +132,58 @@ impl RifeInterpolator {
         }
 
         let mut guard = lock_mutex(&self.loaded, "RIFE session")?;
-        let loaded = guard
-            .as_mut()
-            .context("RIFE interpolator not loaded before inference")?;
         let mut scratch = lock_mutex(&self.scratch, "RIFE scratch")?;
 
-        let dims = PaddedDims::for_frame(w, h);
-        let total_elems = 7 * dims.plane();
+        let run_result: Result<()> = (|| {
+            let loaded = guard
+                .as_mut()
+                .context("RIFE interpolator not loaded before inference")?;
 
-        if scratch.input_tensor.len() < total_elems {
-            scratch.input_tensor.resize(total_elems, 0.0);
+            let dims = PaddedDims::for_frame(w, h);
+            let total_elems = 7 * dims.plane();
+
+            if scratch.input_tensor.len() < total_elems {
+                scratch.input_tensor.resize(total_elems, 0.0);
+            }
+
+            pack_rife_input(
+                &frame0[..frame_bytes],
+                &frame1[..frame_bytes],
+                dims,
+                timestep,
+                &mut scratch.input_tensor[..total_elems],
+            );
+
+            let shape = [1, 7, dims.pad_h, dims.pad_w];
+            let tensor = TensorRef::from_array_view((shape, &scratch.input_tensor[..total_elems]))
+                .map_err(|e| anyhow!("Failed to create RIFE input tensor view: {e}"))?;
+
+            let ort_outputs = loaded
+                .session
+                .run(ort::inputs![loaded.input_name.as_str() => tensor])
+                .map_err(|e| anyhow!("RIFE ONNX inference failed: {e}"))?;
+
+            let (_, out_slice) = ort_outputs[loaded.output_name.as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("Failed to extract RIFE output tensor: {e}"))?;
+
+            ensure!(
+                out_slice.len() >= 3 * dims.plane(),
+                "RIFE output tensor too small (got {}, expected {})",
+                out_slice.len(),
+                3 * dims.plane()
+            );
+
+            unpack_rife_output(out_slice, dims, dst_rgb);
+            Ok(())
+        })();
+
+        if let Err(err) = run_result {
+            crate::debug_log!("ERROR", "RIFE inference failed (evicting session): {err:#}");
+            *guard = None;
+            return Err(err);
         }
 
-        pack_rife_input(
-            &frame0[..frame_bytes],
-            &frame1[..frame_bytes],
-            dims,
-            timestep,
-            &mut scratch.input_tensor[..total_elems],
-        );
-
-        let shape = [1, 7, dims.pad_h, dims.pad_w];
-        let tensor = TensorRef::from_array_view((shape, &scratch.input_tensor[..total_elems]))
-            .map_err(|e| anyhow!("Failed to create RIFE input tensor view: {e}"))?;
-
-        let ort_outputs = loaded
-            .session
-            .run(ort::inputs![loaded.input_name.as_str() => tensor])
-            .map_err(|e| anyhow!("RIFE ONNX inference failed: {e}"))?;
-
-        let (_, out_slice) = ort_outputs[loaded.output_name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Failed to extract RIFE output tensor: {e}"))?;
-
-        unpack_rife_output(out_slice, dims, dst_rgb);
         Ok(())
     }
 }
